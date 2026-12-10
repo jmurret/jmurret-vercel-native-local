@@ -5,6 +5,7 @@
 # Needs: node, curl.
 # Set SUPABASE_ACCESS_TOKEN and SUPABASE_PROJECT_REF (or pass the ref as the first argument).
 # MGMT_URL is the local Management API (default http://localhost:8080).
+# It then deploys supabase/functions with scripts/deploy-functions.sh (SKIP_FUNCTIONS=1 skips this).
 # It then sets SUPABASE_MANAGEMENT_API_URL on the linked Vercel project (production, preview, development) to
 # VERCEL_MGMT_URL, or to MGMT_URL when that is not set. Vercel functions cannot reach localhost, so set VERCEL_MGMT_URL
 # to a public tunnel URL of the local Management API. Set SKIP_VERCEL=1 to skip this step. Needs the vercel CLI and
@@ -59,6 +60,14 @@ for file in supabase/migrations/*.sql; do
   echo "Applied $base" >&2
 done
 [ -n "${schema_present:-}" ] || echo "Schema created." >&2
+
+echo >&2
+echo "==> Edge Functions" >&2
+if [ -n "${SKIP_FUNCTIONS:-}" ]; then
+  echo "SKIP_FUNCTIONS is set. Skipped." >&2
+else
+  MGMT_URL="$mgmt" bash scripts/deploy-functions.sh "$ref"
+fi
 
 echo >&2
 echo "==> Vercel: SUPABASE_MANAGEMENT_API_URL" >&2

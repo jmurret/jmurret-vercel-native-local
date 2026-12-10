@@ -22,7 +22,7 @@ const JIT_ROLE = 'postgres';
 const PROBE_TIMEOUT_MS = 5000;
 const SAFE_CLAIMS = [
   'iss', 'sub', 'aud', 'role', 'exp', 'iat', 'nbf', 'email', 'scope', 'aal', 'is_anonymous',
-  'owner', 'owner_id', 'project', 'project_id', 'environment', 'user_id', 'act',
+  'owner', 'owner_id', 'project', 'project_id', 'environment', 'user_id', 'act', 'ref',
 ];
 const CLIENT_OPTIONS = { auth: { persistSession: false, autoRefreshToken: false } };
 
@@ -236,6 +236,53 @@ async function resolveJitCredential(server) {
   return { token, info: { role: JIT_ROLE, ...fields } };
 }
 
+const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
+const JWT_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:jwt';
+
+// RFC 8693 token exchange (POST <management api>/v1/oauth/token). Trades the default-role (service_role) resource
+// token for a short-lived JWT signed with the project's own key, which Auth admin and Edge Functions accept. It
+// needs no client credentials. Never throws and never returns the subject token.
+async function exchangeResourceToken(subjectToken, ref = SUPABASE_URL_INFO.project_ref) {
+  const { management_api: mgmt } = SUPABASE_URL_INFO;
+  if (!subjectToken) return { info: { skipped: 'no resource token' } };
+  if (!mgmt) return { info: { skipped: 'Supabase URL is not a <ref>.supabase.co host' } };
+  const started = Date.now();
+  const endpoint = `${mgmt}/v1/oauth/token`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+      body: new URLSearchParams({ grant_type: TOKEN_EXCHANGE_GRANT, subject_token: subjectToken, subject_token_type: JWT_TOKEN_TYPE }),
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    });
+    const text = await res.text();
+    let body = null;
+    try {
+      body = JSON.parse(text);
+    } catch {}
+    const info = { endpoint, status: res.status, ms: Date.now() - started, project_ref: ref ?? null };
+    if (res.status !== 200 || !body?.access_token) {
+      const message = body?.error_description ?? body?.message ?? text;
+      return { info: { ...info, error_code: typeof body?.error === 'string' ? body.error : null, error: String(message).slice(0, 500) } };
+    }
+    const token = body.access_token;
+    return {
+      token,
+      info: {
+        ...info,
+        token_type: body.token_type ?? null,
+        issued_token_type: body.issued_token_type ?? null,
+        expires_in: body.expires_in ?? null,
+        project_refs: body.project_refs ?? null,
+        jwt_header: jwtHeader(token),
+        claims: safeClaims(decodeJwt(token)),
+      },
+    };
+  } catch (err) {
+    return { info: { endpoint, status: null, error: err.message, ms: Date.now() - started } };
+  }
+}
+
 async function requestJitAccess(token, ref = SUPABASE_URL_INFO.project_ref) {
   const { management_api: mgmt } = SUPABASE_URL_INFO;
   if (!mgmt || !ref) return { skipped: 'Supabase URL is not a <ref>.supabase.co host' };
@@ -376,6 +423,7 @@ function serve(name, run) {
 
 module.exports = {
   JIT_ROLE,
+  SUPABASE_URL,
   SUPABASE_URL_INFO,
   KEY_ENV_VARS,
   ANON_KEY_ENV_VARS,
@@ -389,6 +437,7 @@ module.exports = {
   resolveServerCredential,
   resolveJitCredential,
   requestJitAccess,
+  exchangeResourceToken,
   loginWithToken,
   loginPooler,
   noJitTokenResult,

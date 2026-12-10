@@ -1,7 +1,9 @@
 const dns = require('node:dns');
 const { runChecks } = require('../checks');
+const { runServiceProbes } = require('../service-probes');
 const {
   JIT_ROLE,
+  SUPABASE_URL,
   SUPABASE_URL_INFO,
   KEY_ENV_VARS,
   ANON_KEY_ENV_VARS,
@@ -15,6 +17,7 @@ const {
   resolveServerCredential,
   resolveJitCredential,
   requestJitAccess,
+  exchangeResourceToken,
   loginWithToken,
   loginPooler,
   noJitTokenResult,
@@ -104,7 +107,7 @@ async function traced(versions, name, client, probe) {
 // The requests to the project api-gateway. make(key, options) creates each client: makeClient for api-gateway
 // v1, or a gatewayClientFactory client for v2. The controls show that the role comes from the resource token:
 // without it the request must run as anon, and with a tampered signature Supabase must reject it (401 PGRST301).
-async function gatewayProbes(server, make, skipped) {
+async function gatewayProbes(server, make, skipped, variant, exchangedToken) {
   const versions = {};
   const resourceToken = server.ctx?.resourceToken;
   const serverClient = () => make(...server.clientArgs);
@@ -116,12 +119,25 @@ async function gatewayProbes(server, make, skipped) {
     ]);
     return { apikey_only: apikeyOnly, tampered_token: tampered };
   };
-  const [access, databaseIdentity, controls] = await Promise.all([
+  const runServices = async () => {
+    const probes = await runServiceProbes({
+      baseUrl: SUPABASE_URL,
+      apikey: server.ctx.apikey,
+      resourceToken,
+      exchangedToken,
+      variant,
+      functionName: process.env.EDGE_FUNCTION_NAME,
+    });
+    for (const [name, r] of Object.entries(probes)) if (r.gateway_version) versions[name] = r.gateway_version;
+    return probes;
+  };
+  const [access, databaseIdentity, controls, services] = await Promise.all([
     hasClient ? traced(versions, 'access', serverClient(), probeAccess) : skipped,
     hasClient ? traced(versions, 'database_identity', serverClient(), dbWhoami) : skipped,
     hasClient && resourceToken ? runControls() : skipped,
+    hasClient && resourceToken && server.ctx.apikey ? runServices() : skipped,
   ]);
-  return { access, database_identity: databaseIdentity, controls, gateway_versions: versions };
+  return { access, database_identity: databaseIdentity, controls, services, gateway_versions: versions };
 }
 
 // The direct host has an A record only with the IPv4 add-on, and always has an AAAA record. Prefer IPv4, fall back to IPv6,
@@ -162,9 +178,11 @@ async function runDiagnostics(req) {
   const noJitToken = noJitTokenResult(jit);
   const directHost = SUPABASE_URL_INFO.project_ref ? `db.${SUPABASE_URL_INFO.host}` : null;
   const isOidcPath = server.info.auth_path === 'vercel_oidc_marketplace';
+  // Auth admin and Edge Functions with verify_jwt on need the exchanged token, so exchange before the probes.
+  const exchange = await exchangeResourceToken(resourceToken);
   const [v1, v2, jitApi, jitApiDefaultRole, jitLogin, jitLoginNoJit, directLogin, endUser] = await Promise.all([
-    gatewayProbes(server, makeClient, skipped),
-    gatewayProbes(server, gatewayClientFactory('v2'), skipped),
+    gatewayProbes(server, makeClient, skipped, 'v1', exchange.token),
+    gatewayProbes(server, gatewayClientFactory('v2'), skipped, 'v2', exchange.token),
     jitToken ? requestJitAccess(jitToken) : noJitToken,
     // Control: the default-role (service_role) token must not get JIT access to JIT_ROLE.
     resourceToken ? requestJitAccess(resourceToken) : noToken,
@@ -186,13 +204,13 @@ async function runDiagnostics(req) {
       ...server.info,
       access: v1.access,
       database_identity: v1.database_identity,
-      ...(isOidcPath && { controls: v1.controls }),
+      ...(isOidcPath && { controls: v1.controls, services: v1.services }),
     },
     // The same requests with sb-forward-traffic: true, and the gateway version that answered each one.
     gateway_v2: {
       access: v2.access,
       database_identity: v2.database_identity,
-      ...(isOidcPath && { controls: v2.controls }),
+      ...(isOidcPath && { controls: v2.controls, services: v2.services }),
       gateway_versions: v2.gateway_versions,
     },
     jit: {
@@ -203,6 +221,7 @@ async function runDiagnostics(req) {
       postgres_login_no_jit: jitLoginNoJit,
       direct_login: directLogin,
     },
+    token_exchange: exchange.info,
     end_user: endUser,
   };
   const checks = await runChecks(data, server.ctx, { exclude: ['cross_tenant'] });

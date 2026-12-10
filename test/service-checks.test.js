@@ -1,0 +1,167 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { runServiceProbes } = require('../service-probes');
+const { REF, oidcData, check } = require('./helpers');
+
+const ctx = { resourceToken: 'not-a-jwt' };
+const OK = { status: 200, ms: 5 };
+const probes = (overrides = {}) => ({
+  auth_admin_list_users: { ...OK, user_count: 1 },
+  storage_list: { ...OK, bucket_count: 2 },
+  edge_function: { ...OK, function: 'whoami-vercel' },
+  edge_function_no_token: { status: 401, error: 'Missing authorization header', function: 'whoami-vercel' },
+  ...overrides,
+});
+const versions = (v) => ({ auth_admin_list_users: v, storage_list: v, edge_function: v, edge_function_no_token: v, database_identity: v });
+const data = ({ v1 = probes(), v2 = probes(), db = { current_user: 'service_role' }, claims = { act: { sub: 's' }, environment: 'production' } } = {}) =>
+  oidcData({
+    server_credential: {
+      auth_path: 'vercel_oidc_marketplace',
+      resource_token: { claims },
+      database_identity: db,
+      services: v1,
+    },
+    gateway_v2: { database_identity: db, services: v2, gateway_versions: versions('v2') },
+  });
+
+test('service checks pass on api-gateway v1 and v2', async () => {
+  for (const id of ['service_auth_admin_list_users', 'service_edge_function', 'service_edge_function_no_token', 'service_storage_list']) {
+    const r = await check(id, { data: data(), ctx });
+    assert.deepEqual([id, r.status, r.detail], [id, 'pass', 'v1 pass, v2 pass']);
+  }
+});
+
+test('a rejected token fails the service check on the gateway that rejected it', async () => {
+  const rejected = { status: 401, error: 'invalid JWT' };
+  for (const [id, probe] of [
+    ['service_auth_admin_list_users', 'auth_admin_list_users'],
+    ['service_storage_list', 'storage_list'],
+    ['service_edge_function', 'edge_function'],
+  ]) {
+    const r = await check(id, { data: data({ v2: probes({ [probe]: rejected }) }), ctx });
+    assert.deepEqual([id, r.status, r.variants.v1.status, r.variants.v2.status], [id, 'fail', 'pass', 'fail']);
+  }
+});
+
+test('a missing Edge Function warns with the deploy hint; a network error fails', async () => {
+  const missing = { status: 404, error: 'Requested function was not found' };
+  const r = await check('service_edge_function', { data: data({ v1: probes({ edge_function: missing }), v2: probes({ edge_function: missing }) }), ctx });
+  assert.equal(r.status, 'warn');
+  assert.match(r.variants.v1.detail, /supabase functions deploy/);
+  const net = await check('service_storage_list', { data: data({ v1: probes({ storage_list: { status: null, error: 'timeout' } }) }), ctx });
+  assert.equal(net.variants.v1.status, 'fail');
+});
+
+test('the edge function control fails when the function answers a request without a JWT', async () => {
+  const open = { status: 200, function: 'whoami-vercel' };
+  const r = await check('service_edge_function_no_token', { data: data({ v1: probes({ edge_function_no_token: open }) }), ctx });
+  assert.equal(r.status, 'fail');
+  assert.match(r.variants.v1.detail, /verify_jwt is off/);
+});
+
+test('a v2 probe that api-gateway v1 answered is inconclusive', async () => {
+  const d = data();
+  d.gateway_v2.gateway_versions.storage_list = 'v1';
+  const r = await check('service_storage_list', { data: d, ctx });
+  assert.deepEqual([r.status, r.variants.v2.status], ['warn', 'warn']);
+});
+
+test('service checks skip without probes', async () => {
+  const d = oidcData({ server_credential: { auth_path: 'vercel_oidc_marketplace', resource_token: { claims: {} } } });
+  const r = await check('service_storage_list', { data: d, ctx });
+  assert.equal(r.status, 'skip');
+});
+
+test('gateway_accepts_extra_claims: pass when accepted, fail when rejected, warn without the claims', async () => {
+  const ok = await check('gateway_accepts_extra_claims', { data: data(), ctx });
+  assert.deepEqual([ok.status, ok.detail], ['pass', 'v1 pass, v2 pass']);
+  const rejected = await check('gateway_accepts_extra_claims', { data: data({ db: { error_code: 'PGRST301', error: 'bad' } }), ctx });
+  assert.equal(rejected.status, 'fail');
+  const none = await check('gateway_accepts_extra_claims', { data: data({ claims: { role: 'service_role' } }), ctx });
+  assert.equal(none.status, 'warn');
+});
+
+test('runServiceProbes sends the token, forwarding header and apikey, and keeps no body', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, ...init });
+    const edge = url.includes('/functions/');
+    const unauth = !init.headers.Authorization;
+    const body = edge ? (unauth ? { message: 'Missing authorization header' } : { sub: 'secret-sub' })
+      : url.includes('/auth/') ? { users: [{ email: 'x@y.z' }] } : [{ id: 'b' }];
+    return new Response(JSON.stringify(body), {
+      status: edge && unauth ? 401 : 200,
+      headers: { 'sb-gateway-version': 'v2' },
+    });
+  };
+  const r = await runServiceProbes({ baseUrl: 'https://x.supabase.co', apikey: 'pub', resourceToken: 'tok', exchangedToken: 'xtok', variant: 'v2', fetchImpl });
+  assert.equal(calls.length, 4);
+  assert.ok(calls.every((c) => c.headers.apikey === 'pub' && c.headers['sb-forward-traffic'] === 'true'));
+  const bearer = (path) => calls.find((c) => c.url.includes(path) && c.headers.Authorization)?.headers.Authorization;
+  assert.equal(bearer('/auth/v1/admin'), 'Bearer xtok');
+  assert.equal(bearer('/functions/v1'), 'Bearer xtok');
+  assert.equal(bearer('/storage/v1'), 'Bearer tok');
+  assert.equal(calls.filter((c) => c.headers.Authorization).length, 3);
+  assert.equal(r.auth_admin_list_users.user_count, 1);
+  assert.equal(r.storage_list.bucket_count, 1);
+  assert.equal(r.edge_function_no_token.status, 401);
+  assert.equal(r.edge_function.gateway_version, 'v2');
+  assert.doesNotMatch(JSON.stringify(r), /secret-sub|x@y\.z|tok"/);
+  const v1 = await runServiceProbes({ baseUrl: 'https://x.supabase.co', apikey: 'pub', resourceToken: 'tok', exchangedToken: 'xtok', variant: 'v1', fetchImpl });
+  assert.ok(v1 && calls.slice(4).every((c) => !('sb-forward-traffic' in c.headers)));
+});
+
+test('runServiceProbes skips Auth admin and the Edge Function when the exchange gave no token', async () => {
+  const fetchImpl = async () => new Response(JSON.stringify([]), { status: 200 });
+  const r = await runServiceProbes({ baseUrl: 'https://x.supabase.co', apikey: 'pub', resourceToken: 'tok', exchangedToken: undefined, variant: 'v1', fetchImpl });
+  assert.ok(r.auth_admin_list_users.skipped && r.edge_function.skipped);
+  assert.equal(r.storage_list.status, 200);
+  assert.equal(r.edge_function_no_token.status, 200);
+});
+
+test('a skipped exchange probe skips the service check', async () => {
+  const skipped = { skipped: 'token exchange did not return a token' };
+  const r = await check('service_auth_admin_list_users', { data: data({ v1: probes({ auth_admin_list_users: skipped }), v2: probes({ auth_admin_list_users: skipped }) }), ctx });
+  assert.equal(r.status, 'skip');
+});
+
+const xdata = (exchange, claims = { act: { sub: 'owner:t:project:p:environment:production' }, environment: 'production' }) =>
+  oidcData({ server_credential: { auth_path: 'vercel_oidc_marketplace', resource_token: { claims: { role: 'service_role', ...claims } } }, token_exchange: exchange });
+const GOOD = {
+  status: 200, ms: 40, project_ref: REF, token_type: 'Bearer', issued_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+  expires_in: 900, project_refs: [REF],
+  claims: { iss: 'supabase', ref: REF, role: 'service_role', act: { sub: 'owner:t:project:p:environment:production' }, environment: 'production' },
+};
+
+test('token_exchange_ok passes on a well-formed response and fails on a wrong shape', async () => {
+  assert.equal((await check('token_exchange_ok', { data: xdata(GOOD), ctx })).status, 'pass');
+  const other = await check('token_exchange_ok', { data: xdata({ ...GOOD, project_refs: ['zzzzzzzzzzzzzzzzzzzz'] }), ctx });
+  assert.equal(other.status, 'fail');
+  assert.match(other.detail, /project_refs/);
+  const type = await check('token_exchange_ok', { data: xdata({ ...GOOD, token_type: 'mac' }), ctx });
+  assert.equal(type.status, 'fail');
+});
+
+test('token_exchange_ok: invalid_grant fails with a hint, a flag-off 404 warns, a network error fails', async () => {
+  const grant = await check('token_exchange_ok', { data: xdata({ status: 400, error_code: 'invalid_grant', error: 'bad token' }), ctx });
+  assert.equal(grant.status, 'fail');
+  assert.match(grant.detail, /project/);
+  const off = await check('token_exchange_ok', { data: xdata({ status: 404, error: 'Unsupported grant_type' }), ctx });
+  assert.equal(off.status, 'warn');
+  assert.match(off.detail, /enableOAuthTokenExchange/);
+  assert.equal((await check('token_exchange_ok', { data: xdata({ status: null, error: 'timeout' }), ctx })).status, 'fail');
+  assert.equal((await check('token_exchange_ok', { data: xdata({ skipped: 'no resource token' }), ctx })).status, 'skip');
+});
+
+test('token_exchange_claims compares the exchanged token with the resource token', async () => {
+  const env = { SUPABASE_URL: 'x' };
+  assert.equal((await check('token_exchange_claims', { data: xdata(GOOD), ctx, env })).status, 'pass');
+  const wrongIss = await check('token_exchange_claims', { data: xdata({ ...GOOD, claims: { ...GOOD.claims, iss: 'https://oidc.vercel.com' } }), ctx });
+  assert.equal(wrongIss.status, 'fail');
+  assert.match(wrongIss.detail, /iss/);
+  const wrongRole = await check('token_exchange_claims', { data: xdata({ ...GOOD, claims: { ...GOOD.claims, role: 'anon' } }), ctx });
+  assert.match(wrongRole.detail, /role/);
+  const long = await check('token_exchange_claims', { data: xdata({ ...GOOD, expires_in: 3600 }), ctx });
+  assert.match(long.detail, /expires_in/);
+  assert.equal((await check('token_exchange_claims', { data: xdata({ status: 400, error: 'x' }), ctx })).status, 'skip');
+});

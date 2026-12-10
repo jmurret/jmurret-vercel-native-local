@@ -134,6 +134,7 @@ function buildContext(data, ctx, env, nowMs) {
     crossTenant: data.cross_tenant ?? null,
     crossTenantS3: data.cross_tenant_s3 ?? null,
     gatewayV2: data.gateway_v2 ?? null,
+    exchange: data.token_exchange ?? null,
   };
 }
 
@@ -236,6 +237,164 @@ function crossTenantJitCheck(probe) {
 const NO_ROUTE_CODES =['ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'ETIMEDOUT'];
 const isAuthFailure = (r) => r.code === '28P01' || /password authentication failed/.test(r.error);
 const isNoRoute = (r) => NO_ROUTE_CODES.includes(r.code) || r.error === 'timeout expired';
+
+const EXCHANGE_HINTS = {
+  invalid_grant: 'The subject token failed verification, has a role other than service_role, or is not bound to this project (sub, installation or environment).',
+  invalid_target: 'The audience is not the project ref of the subject token.',
+  unsupported_token_type: 'The subject_token_type must be urn:ietf:params:oauth:token-type:jwt.',
+  temporarily_unavailable: 'Rate limited: more than 60 exchanges per project or 600 requests per client address in 60 seconds.',
+};
+const FLAG_OFF = 'The token-exchange grant is off (enableOAuthTokenExchange). Auth admin and Edge Functions with verify_jwt on cannot accept the Vercel token until it is on.';
+const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token';
+const EXCHANGE_MAX_TTL_S = 15 * 60;
+
+const needExchange = (c) => {
+  const s = needResource(c);
+  if (s) return s;
+  if (!c.exchange) return skip('Token exchange was not run.');
+  return c.exchange.skipped ? skip(c.exchange.skipped) : null;
+};
+
+const EXCHANGE_CHECKS = [
+  {
+    id: 'token_exchange_ok',
+    group: 'token_exchange',
+    description: 'POST /v1/oauth/token (RFC 8693 token exchange) trades the resource token for a project-signed JWT',
+    run: (c) => {
+      const s = needExchange(c);
+      if (s) return s;
+      const x = c.exchange;
+      const expected = '200 with a Bearer access_token for this project';
+      const actual = { status: x.status ?? null, ...(x.error_code && { error_code: x.error_code }), ...(x.error && { error: x.error }) };
+      if (x.status === null) return fail(expected, actual, x.error);
+      if (x.status === 404 && /unsupported grant_type/i.test(x.error ?? '')) return warn(expected, actual, FLAG_OFF);
+      if (x.status !== 200 || x.error) return fail(expected, actual, EXCHANGE_HINTS[x.error_code] ?? x.error);
+      const refs = Array.isArray(x.project_refs) ? x.project_refs : null;
+      const problems = [];
+      if (String(x.token_type ?? '').toLowerCase() !== 'bearer') problems.push(`token_type is ${x.token_type ?? 'missing'}, not Bearer`);
+      if (x.issued_token_type !== ACCESS_TOKEN_TYPE) problems.push(`issued_token_type is ${x.issued_token_type ?? 'missing'}`);
+      if (x.project_ref && !(refs?.length === 1 && refs[0] === x.project_ref)) problems.push(`project_refs is ${JSON.stringify(refs)}, not [${x.project_ref}]`);
+      const result = { status: x.status, token_type: x.token_type, issued_token_type: x.issued_token_type, expires_in: x.expires_in, project_refs: refs, ms: x.ms };
+      return problems.length ? fail(expected, result, problems.join('; ')) : pass(expected, result);
+    },
+  },
+  {
+    id: 'token_exchange_claims',
+    group: 'token_exchange',
+    description: 'The exchanged token is signed by the project (iss supabase), has the ref, role service_role, act and environment of the resource token, and lives at most 15 minutes',
+    run: (c) => {
+      const s = needExchange(c);
+      if (s) return s;
+      const x = c.exchange;
+      if (x.status !== 200 || x.error) return skip('No token was exchanged.');
+      const claims = x.claims ?? {};
+      const expected = {
+        iss: 'supabase',
+        ref: c.url?.project_ref ?? x.project_ref ?? null,
+        role: EXPECTED_ROLE,
+        'act.sub': c.res.act?.sub ?? null,
+        environment: c.res.environment ?? null,
+      };
+      const actual = { iss: claims.iss ?? null, ref: claims.ref ?? null, role: claims.role ?? null, 'act.sub': claims.act?.sub ?? null, environment: claims.environment ?? null, expires_in: x.expires_in ?? null };
+      const wrong = Object.keys(expected).filter((k) => expected[k] !== null && expected[k] !== actual[k]);
+      const missing = ['act.sub', 'environment'].filter((k) => !actual[k]);
+      if (typeof x.expires_in !== 'number' || x.expires_in > EXCHANGE_MAX_TTL_S) wrong.push('expires_in');
+      if (wrong.length) return fail(expected, actual, `Unexpected: ${wrong.join(', ')}.`);
+      if (missing.length) return warn(expected, actual, `Missing claims: ${missing.join(', ')}.`);
+      return pass(expected, actual);
+    },
+  },
+];
+
+const SERVICE_HINTS = {
+  401: 'The service rejected the resource token. Check that the project accepts the integration issuer for this service.',
+  403: 'The service rejected the resource token. Check that the project accepts the integration issuer for this service.',
+};
+
+// A check for one service probe of c.sc.services. `gateway` names the probe in gateway_v2.gateway_versions.
+function serviceCheck({ id, probe, description, expected, notDeployed }) {
+  return {
+    id,
+    group: 'services',
+    gateway: [probe],
+    description,
+    run: (c) => {
+      const s = needResource(c);
+      if (s) return s;
+      const services = c.sc.services;
+      if (!services || services.skipped) return skip(services?.skipped ?? 'Service probes were not run.');
+      const r = services[probe];
+      if (!r) return skip('Probe was not run.');
+      if (r.skipped) return skip(r.skipped);
+      const actual = { status: r.status ?? null, ...(r.error_code && { error_code: r.error_code }), ...(r.error && { error: r.error }) };
+      if (r.status === null) return fail(expected, actual, r.error);
+      if (notDeployed && r.status === 404) return warn(expected, actual, notDeployed);
+      if (r.error) return fail(expected, actual, SERVICE_HINTS[r.status] ?? r.error);
+      return pass(expected, { status: r.status, ms: r.ms, ...(r.user_count !== undefined && { user_count: r.user_count }), ...(r.bucket_count !== undefined && { bucket_count: r.bucket_count }) });
+    },
+  };
+}
+
+const EDGE_NOT_DEPLOYED =
+  'The Edge Function is not deployed. Deploy supabase/functions/whoami-vercel (`supabase functions deploy whoami-vercel`), or set EDGE_FUNCTION_NAME to a deployed function with verify_jwt on.';
+
+const SERVICE_CHECKS = [
+  serviceCheck({
+    id: 'service_auth_admin_list_users',
+    probe: 'auth_admin_list_users',
+    description: 'auth.admin.listUsers() (GET /auth/v1/admin/users) accepts the exchanged project token',
+    expected: 'HTTP 200 with a users list',
+  }),
+  serviceCheck({
+    id: 'service_edge_function',
+    probe: 'edge_function',
+    description: 'An Edge Function with verify_jwt on (EDGE_FUNCTION_NAME, default whoami-vercel) accepts the exchanged project token',
+    expected: 'HTTP 200',
+    notDeployed: EDGE_NOT_DEPLOYED,
+  }),
+  {
+    id: 'service_edge_function_no_token',
+    group: 'services',
+    gateway: ['edge_function_no_token'],
+    description: 'Control: the Edge Function with verify_jwt on rejects a request without a token (401)',
+    run: (c) => {
+      const s = needResource(c);
+      if (s) return s;
+      const services = c.sc.services;
+      if (!services || services.skipped) return skip(services?.skipped ?? 'Service probes were not run.');
+      const r = services.edge_function_no_token;
+      if (!r) return skip('Probe was not run.');
+      if (r.skipped) return skip(r.skipped);
+      const expected = 'HTTP 401';
+      const actual = { status: r.status ?? null, ...(r.error && { error: r.error }) };
+      if (r.status === 404) return warn(expected, actual, EDGE_NOT_DEPLOYED);
+      if (r.status === 401) return pass(expected, actual);
+      if (r.status === null) return fail(expected, actual, r.error);
+      return fail(expected, actual, 'The function answered a request without a JWT, so verify_jwt is off.');
+    },
+  },
+  serviceCheck({
+    id: 'service_storage_list',
+    probe: 'storage_list',
+    description: 'storage.listBuckets() (GET /storage/v1/bucket) accepts the resource token',
+    expected: 'HTTP 200 with a bucket list',
+  }),
+  {
+    id: 'gateway_accepts_extra_claims',
+    group: 'services',
+    gateway: ['database_identity'],
+    description: 'The gateway accepts the resource token with its extra act and environment claims',
+    run: (c) => {
+      const s = needDb(c);
+      if (s) return s;
+      const claims = { act: c.res.act ?? null, environment: c.res.environment ?? null };
+      const missing = Object.keys(claims).filter((k) => !claims[k]);
+      if (missing.length) return warn('token with act and environment claims', claims, `The token has no ${missing.join(' or ')} claim, so acceptance of it is not tested.`);
+      if (c.db.error) return fail('accepted', c.db.error_code ?? c.db.error, 'The gateway or Supabase rejected a token that carries act and environment claims.');
+      return pass('accepted', { act_sub: claims.act.sub ?? null, environment: claims.environment });
+    },
+  },
+];
 
 const CHECKS = [
   {
@@ -855,6 +1014,8 @@ const CHECKS = [
       return pass('valid entries for other tenants', actual);
     },
   },
+  ...EXCHANGE_CHECKS,
+  ...SERVICE_CHECKS,
   ...CROSS_TENANT_SERVICES.map(crossTenantServiceCheck),
   ...JIT_PROBES.map(crossTenantJitCheck),
   {
@@ -886,7 +1047,7 @@ async function runOne(check, c, deps) {
 // The v2 context replaces the api-gateway results with the results of the requests sent to api-gateway v2.
 const v2Context = (c) => ({
   ...c,
-  sc: { ...c.sc, access: c.gatewayV2.access },
+  sc: { ...c.sc, access: c.gatewayV2.access, services: c.gatewayV2.services },
   db: c.gatewayV2.database_identity ?? null,
   controls: c.gatewayV2.controls ?? null,
 });

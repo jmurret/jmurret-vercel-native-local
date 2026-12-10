@@ -18,6 +18,9 @@ const MANAGEMENT_APIS = [
   ['.supabase.red', 'https://api.supabase.green'],
   ['.supabase.co', 'https://api.supabase.com'],
 ];
+// Optional override of the Management API base URL (for example http://localhost:8080 for a local platform stack).
+// It replaces the host suffix lookup above, for the token exchange and the JIT probe.
+const MANAGEMENT_API_OVERRIDE = (process.env.SUPABASE_MANAGEMENT_API_URL ?? '').trim().replace(/\/+$/, '') || null;
 const JIT_ROLE = 'postgres';
 const PROBE_TIMEOUT_MS = 5000;
 const SAFE_CLAIMS = [
@@ -32,12 +35,14 @@ function describeSupabaseUrl() {
   try {
     const { host, hostname } = new URL(SUPABASE_URL);
     const mgmt = MANAGEMENT_APIS.find(([suffix]) => hostname.endsWith(suffix));
-    // The project ref is only derivable from <ref>.supabase.<tld> hosts, not custom domains.
+    // The project ref is only derivable from <ref>.supabase.<tld> hosts, not custom domains. With a Management API
+    // override on another host (a local stack), take it from SUPABASE_PROJECT_REF.
+    const envRef = process.env.SUPABASE_PROJECT_REF;
     Object.assign(info, {
       valid: true,
       host,
-      project_ref: mgmt ? hostname.split('.')[0] : null,
-      management_api: mgmt ? mgmt[1] : null,
+      project_ref: mgmt ? hostname.split('.')[0] : MANAGEMENT_API_OVERRIDE && envRef ? envRef : null,
+      management_api: MANAGEMENT_API_OVERRIDE ?? (mgmt ? mgmt[1] : null),
     });
   } catch {}
   return info;

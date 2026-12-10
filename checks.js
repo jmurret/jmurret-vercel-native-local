@@ -267,7 +267,11 @@ const EXCHANGE_CHECKS = [
       const expected = '200 with a Bearer access_token for this project';
       const actual = { status: x.status ?? null, ...(x.error_code && { error_code: x.error_code }), ...(x.error && { error: x.error }) };
       if (x.status === null) return fail(expected, actual, x.error);
-      if (x.status === 404 && /unsupported grant_type/i.test(x.error ?? '')) return warn(expected, actual, FLAG_OFF);
+      // Flag off: 404 "Unsupported grant_type", or (older API builds) a 400 schema rejection that does not list the grant.
+      const grantUnsupported =
+        (x.status === 404 && /unsupported grant_type/i.test(x.error ?? '')) ||
+        (x.status === 400 && /grant_type: Invalid option/i.test(x.error ?? '') && !/token-exchange/.test(x.error ?? ''));
+      if (grantUnsupported) return warn(expected, actual, FLAG_OFF);
       if (x.status !== 200 || x.error) return fail(expected, actual, EXCHANGE_HINTS[x.error_code] ?? x.error);
       const refs = Array.isArray(x.project_refs) ? x.project_refs : null;
       const problems = [];

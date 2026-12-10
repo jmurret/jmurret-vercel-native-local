@@ -8,6 +8,7 @@
     "dev": "node server.js",
     "test": "node --test 'test/*.test.js'",
     "bootstrap": "bash scripts/bootstrap.sh",
+    "bootstrap:local": "bash scripts/bootstrap-local.sh",
     "enable-jit": "bash scripts/enable-jit.sh"
   },
   "keywords": [],

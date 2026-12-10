@@ -55,3 +55,23 @@ test('without a resource token the exchange is skipped and nothing is sent', asy
   assert.equal(calls.length, 0);
   assert.ok(result.info.skipped);
 });
+
+test('SUPABASE_MANAGEMENT_API_URL overrides the host-derived management API', () => {
+  const { execFileSync } = require('node:child_process');
+  const run = (env) =>
+    JSON.parse(
+      execFileSync(process.execPath, ['-e', 'console.log(JSON.stringify(require("./diagnostics-core").SUPABASE_URL_INFO))'], {
+        cwd: require('node:path').join(__dirname, '..'),
+        env: { PATH: process.env.PATH, ...env },
+        encoding: 'utf8',
+      }),
+    );
+  const hosted = run({ SUPABASE_URL: 'https://abcdefghijklmnopqrst.supabase.red', SUPABASE_MANAGEMENT_API_URL: 'http://localhost:8080/' });
+  assert.equal(hosted.management_api, 'http://localhost:8080');
+  assert.equal(hosted.project_ref, 'abcdefghijklmnopqrst');
+  const local = run({ SUPABASE_URL: 'http://localhost:54321', SUPABASE_MANAGEMENT_API_URL: 'http://localhost:8080', SUPABASE_PROJECT_REF: 'localref' });
+  assert.equal(local.management_api, 'http://localhost:8080');
+  assert.equal(local.project_ref, 'localref');
+  const none = run({ SUPABASE_URL: 'https://abcdefghijklmnopqrst.supabase.red' });
+  assert.equal(none.management_api, 'https://api.supabase.green');
+});

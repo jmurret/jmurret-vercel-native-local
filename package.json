@@ -9,7 +9,8 @@
     "test": "node --test 'test/*.test.js'",
     "bootstrap": "bash scripts/bootstrap.sh",
     "bootstrap:local": "bash scripts/bootstrap-local.sh",
-    "enable-jit": "bash scripts/enable-jit.sh"
+    "enable-jit": "bash scripts/enable-jit.sh",
+    "deploy-functions": "bash scripts/deploy-functions.sh"
   },
   "keywords": [],
   "author": "",

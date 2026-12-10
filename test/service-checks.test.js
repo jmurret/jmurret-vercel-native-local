@@ -149,6 +149,12 @@ test('token_exchange_ok: invalid_grant fails with a hint, a flag-off 404 warns, 
   const off = await check('token_exchange_ok', { data: xdata({ status: 404, error: 'Unsupported grant_type' }), ctx });
   assert.equal(off.status, 'warn');
   assert.match(off.detail, /enableOAuthTokenExchange/);
+  const schema = await check('token_exchange_ok', {
+    data: xdata({ status: 400, error: 'grant_type: Invalid option: expected one of "authorization_code"|"refresh_token"|"urn:ietf:params:oauth:grant-type:jwt-bearer",: Unrecognized keys: "subject_token", "subject_token_type"' }),
+    ctx,
+  });
+  assert.equal(schema.status, 'warn');
+  assert.match(schema.detail, /enableOAuthTokenExchange/);
   assert.equal((await check('token_exchange_ok', { data: xdata({ status: null, error: 'timeout' }), ctx })).status, 'fail');
   assert.equal((await check('token_exchange_ok', { data: xdata({ skipped: 'no resource token' }), ctx })).status, 'skip');
 });

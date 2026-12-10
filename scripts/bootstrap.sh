@@ -14,6 +14,8 @@
 # Step 3 applies supabase/migrations through the Management API, unless public.whoami_vercel()
 # and public.countries already exist. It checks with the token, or with the Data API when
 # .env.local has a publishable key. It needs the token to apply the migrations.
+# Step 3b deploys supabase/functions through the Management API with scripts/deploy-functions.sh
+# (the Edge Function checks need whoami-vercel). It needs the token. Set SKIP_FUNCTIONS=1 to skip it.
 # Step 4 offers to enable the Supabase IPv4 add-on when db.<project host> has no A record.
 # Step 5 enables JIT with scripts/enable-jit.sh.
 # Step 6 sets SUPABASE_ANON_KEY to the legacy anon key of this project when it is not set and
@@ -22,7 +24,7 @@
 # it reads the legacy anon key with the token, or asks for it (hidden). The target prompts run
 # only with a terminal.
 # Step 7 redeploys production.
-# A failure in step 4, 5, 6 or 7 only prints a warning.
+# A failure in step 3b, 4, 5, 6 or 7 only prints a warning.
 # Needs: vercel CLI, node, curl. Run `vercel link` once before.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -294,6 +296,16 @@ else
     echo "Applied $base" >&2
   done
   echo "Schema created. Later runs find it and do not ask for a token." >&2
+fi
+
+echo >&2
+echo "==> Step 3b: Edge Functions" >&2
+if [ -n "${SKIP_FUNCTIONS:-}" ]; then
+  echo "SKIP_FUNCTIONS is set. Skipped." >&2
+elif [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
+  echo "WARNING: Edge Functions not deployed. No access token. Set SUPABASE_ACCESS_TOKEN and run pnpm run deploy-functions." >&2
+elif ! MGMT_URL="$mgmt" bash scripts/deploy-functions.sh "$ref"; then
+  echo "WARNING: Edge Functions not deployed. Fix the error above and run pnpm run deploy-functions." >&2
 fi
 
 echo >&2

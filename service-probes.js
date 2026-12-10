@@ -2,6 +2,8 @@ const { GATEWAY_HEADER, variantHeaders, normalizeGatewayVersion } = require('./g
 
 const PROBE_TIMEOUT_MS = 8000;
 const DEFAULT_EDGE_FUNCTION = 'whoami-vercel';
+// Not a JWT. Sent as the bearer token of the Edge Function control.
+const INVALID_TOKEN = 'not.a.jwt';
 const FUNCTION_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 // Calls one Supabase service through the project api-gateway (`variant` v1 or v2) with the resource token.
@@ -56,7 +58,8 @@ async function storageList(args) {
   return { ...dropBody(r), ...(ok ? { bucket_count: r.parsed.length } : { error: 'response is not a list of buckets' }) };
 }
 
-// An Edge Function with verify_jwt on. token null is the control: the gateway must reject a request without a JWT.
+// An Edge Function with verify_jwt on. The control sends INVALID_TOKEN: the function must reject it. A request with
+// no Authorization header is not a valid control, because the gateway turns a valid publishable apikey into a JWT.
 async function edgeFunction(args, name) {
   const r = await callService({ ...args, method: 'POST', path: `/functions/v1/${name}`, body: {} });
   return { function: name, ...dropBody(r) };
@@ -64,7 +67,7 @@ async function edgeFunction(args, name) {
 
 // Runs the service probes for one gateway variant. Storage takes the Vercel resource token. Auth admin and Edge
 // Functions with verify_jwt on accept only project-signed JWTs, so they take the exchanged token (null when the
-// exchange failed; those probes are then skipped). The Edge Function control sends no token.
+// exchange failed; those probes are then skipped). The Edge Function control sends an invalid token.
 async function runServiceProbes({ baseUrl, apikey, resourceToken, exchangedToken, variant, functionName, fetchImpl }) {
   const name = FUNCTION_NAME_RE.test(functionName ?? '') ? functionName : DEFAULT_EDGE_FUNCTION;
   const base = { baseUrl, apikey, variant, fetchImpl };
@@ -73,7 +76,7 @@ async function runServiceProbes({ baseUrl, apikey, resourceToken, exchangedToken
     exchangedToken ? authAdminListUsers({ ...base, token: exchangedToken }) : noExchange,
     storageList({ ...base, token: resourceToken }),
     exchangedToken ? edgeFunction({ ...base, token: exchangedToken }, name) : noExchange,
-    edgeFunction({ ...base, token: null }, name),
+    edgeFunction({ ...base, token: INVALID_TOKEN }, name),
   ]);
   return {
     auth_admin_list_users: authAdmin,

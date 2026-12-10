@@ -360,7 +360,7 @@ const SERVICE_CHECKS = [
     id: 'service_edge_function_no_token',
     group: 'services',
     gateway: ['edge_function_no_token'],
-    description: 'Control: the Edge Function with verify_jwt on rejects a request without a token (401)',
+    description: 'Control: the Edge Function with verify_jwt on rejects a request with an invalid token (401)',
     run: (c) => {
       const s = needResource(c);
       if (s) return s;
@@ -374,7 +374,7 @@ const SERVICE_CHECKS = [
       if (r.status === 404) return warn(expected, actual, EDGE_NOT_DEPLOYED);
       if (r.status === 401) return pass(expected, actual);
       if (r.status === null) return fail(expected, actual, r.error);
-      return fail(expected, actual, 'The function answered a request without a JWT, so verify_jwt is off.');
+      return fail(expected, actual, 'The function answered a request with an invalid JWT, so verify_jwt is off.');
     },
   },
   serviceCheck({

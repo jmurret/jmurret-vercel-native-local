@@ -52,11 +52,11 @@ test('a missing Edge Function warns with the deploy hint; a network error fails'
   assert.equal(net.variants.v1.status, 'fail');
 });
 
-test('the edge function control fails when the function answers a request without a JWT', async () => {
+test('the edge function control fails when the function answers a request with an invalid JWT', async () => {
   const open = { status: 200, function: 'whoami-vercel' };
   const r = await check('service_edge_function_no_token', { data: data({ v1: probes({ edge_function_no_token: open }) }), ctx });
   assert.equal(r.status, 'fail');
-  assert.match(r.variants.v1.detail, /verify_jwt is off/);
+  assert.match(r.variants.v1.detail, /invalid JWT, so verify_jwt is off/);
 });
 
 test('a v2 probe that api-gateway v1 answered is inconclusive', async () => {
@@ -86,8 +86,8 @@ test('runServiceProbes sends the token, forwarding header and apikey, and keeps 
   const fetchImpl = async (url, init) => {
     calls.push({ url, ...init });
     const edge = url.includes('/functions/');
-    const unauth = !init.headers.Authorization;
-    const body = edge ? (unauth ? { message: 'Missing authorization header' } : { sub: 'secret-sub' })
+    const unauth = !init.headers.Authorization || init.headers.Authorization === 'Bearer not.a.jwt';
+    const body = edge ? (unauth ? { message: 'Invalid JWT' } : { sub: 'secret-sub' })
       : url.includes('/auth/') ? { users: [{ email: 'x@y.z' }] } : [{ id: 'b' }];
     return new Response(JSON.stringify(body), {
       status: edge && unauth ? 401 : 200,
@@ -101,7 +101,8 @@ test('runServiceProbes sends the token, forwarding header and apikey, and keeps 
   assert.equal(bearer('/auth/v1/admin'), 'Bearer xtok');
   assert.equal(bearer('/functions/v1'), 'Bearer xtok');
   assert.equal(bearer('/storage/v1'), 'Bearer tok');
-  assert.equal(calls.filter((c) => c.headers.Authorization).length, 3);
+  assert.equal(calls.filter((c) => c.headers.Authorization).length, 4);
+  assert.equal(calls.filter((c) => c.url.includes('/functions/v1') && c.headers.Authorization === 'Bearer not.a.jwt').length, 1);
   assert.equal(r.auth_admin_list_users.user_count, 1);
   assert.equal(r.storage_list.bucket_count, 1);
   assert.equal(r.edge_function_no_token.status, 401);

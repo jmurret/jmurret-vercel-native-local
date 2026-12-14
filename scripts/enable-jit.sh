@@ -4,6 +4,8 @@
 # (CTRL-2145, CTRL-2146). Safe to run many times.
 # `pnpm run bootstrap` sets SUPABASE_URL for this script. To run it alone, set
 # SUPABASE_URL in the shell, or have it in .env.local. Use *.supabase.red for staging.
+# For a local platform stack, set SUPABASE_PROJECT_REF and MGMT_URL (the Management API base URL)
+# instead; they take precedence over SUPABASE_URL (`pnpm run bootstrap:local` sets them).
 # Needs: curl, node, and an experimental API token.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,12 +19,16 @@ if [ -z "$url" ] && [ -f .env.local ]; then
 fi
 host="${url#*://}"
 host="${host%%/*}"
-ref="${host%%.*}"
+ref="${SUPABASE_PROJECT_REF:-${host%%.*}}"
 [ -n "$ref" ] || { echo "SUPABASE_URL is not set and .env.local has none. Set SUPABASE_URL (for example https://<ref>.supabase.co) or run 'pnpm run bootstrap'." >&2; exit 1; }
 case "$host" in
   *.supabase.red) mgmt=https://api.supabase.green dashboard=https://supabase.green/dashboard ;;
   *) mgmt=https://api.supabase.com dashboard=https://supabase.com/dashboard ;;
 esac
+if [ -n "${MGMT_URL:-}" ]; then
+  mgmt="${MGMT_URL%/}"
+  dashboard="$mgmt"
+fi
 
 if [ -z "${SUPABASE_ACCESS_TOKEN:-}" ]; then
   cat >&2 <<EOF

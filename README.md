@@ -11,7 +11,7 @@ Use a Vercel project that has the Supabase Marketplace integration. Then do thes
    - Warns if `SUPABASE_JWT_SECRET`, `SUPABASE_SECRET_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `POSTGRES_URL`, `POSTGRES_PRISMA_URL`, `POSTGRES_URL_NON_POOLING` or `POSTGRES_PASSWORD` is set on the project. An OIDC-only resource must not sync these static secrets. The script does not remove them, so the `no_static_secret` check can show a resource that syncs them.
    - Reads the Supabase project ref and the integration slug from the Vercel store of the resource. It does not need any Supabase variable value, so the Supabase integration does not need to be connected to the Development environment. The slug `supabase` selects production. The slug `supabase-staging` selects staging. For any other slug, the script asks the Management API with your access token. Without a token, it uses production and prints a warning. To skip this lookup, set `SUPABASE_URL` (for example `https://<ref>.supabase.co`) in the shell before you run the script.
    - Replaces `.env.local` with the Development variables. You need them only to run the app locally. If the integration is not connected to Development, `.env.local` has no Supabase values. The script warns if `POSTGRES_POOLER_HOST` or `SUPABASE_PROJECT_REF` is not set on the Vercel project.
-   - Applies the files in `supabase/migrations` (`public.whoami_vercel()` and `public.countries`). It asks once for a Supabase access token. Use an experimental API token. The token is hidden and is not saved. Press Enter to skip it, or set `SUPABASE_ACCESS_TOKEN` to skip the prompt. The schema step checks if the schema exists with the token. Without a token, it checks with the publishable key in `.env.local`, or skips the check. It needs the token to apply the migrations.
+   - Applies the files in `supabase/migrations` (`public.whoami_vercel()`, `public.countries`, and the test matrix fixtures `public.realtime_probe` and the `vercel-oidc-probe` bucket). It skips them only when the functions and tables all exist; the migrations are safe to apply again. It asks once for a Supabase access token. Use an experimental API token. The token is hidden and is not saved. Press Enter to skip it, or set `SUPABASE_ACCESS_TOKEN` to skip the prompt. The schema step checks if the schema exists with the token. Without a token, it checks with the publishable key in `.env.local`, or skips the check. It needs the token to apply the migrations.
    - Deploys the Edge Functions in `supabase/functions` (`whoami-vercel`) through the Management API with `scripts/deploy-functions.sh`. It takes `verify_jwt` for each function from [`supabase/config.toml`](./supabase/config.toml). It needs the access token. If it fails or you skipped the token, the script only prints a warning. Then run `pnpm run deploy-functions`. To run it by hand, set `SUPABASE_ACCESS_TOKEN`, `SUPABASE_PROJECT_REF` and, for a local stack, `MGMT_URL`. You can pass function names as extra arguments to deploy only those. Set `SKIP_FUNCTIONS=1` to skip this step. `pnpm run bootstrap:local` runs the same script.
    - Offers to enable the Supabase IPv4 add-on when `db.<project host>` has no IPv4 address. The add-on is paid. Without it, the direct login check is skipped on Vercel. If the request fails, the script only prints a warning and the manual command.
    - Enables JIT access and SSL enforcement with the same token, until CTRL-2145 and CTRL-2146 are done. If this fails or you skipped the token, the script only prints a warning. Then run `pnpm run enable-jit`. See [Enable JIT by hand](#enable-jit-by-hand-temporary).
@@ -20,6 +20,37 @@ Use a Vercel project that has the Supabase Marketplace integration. Then do thes
    - Redeploys the latest Ready production deployment, because a deployment only sees the variables that existed when it was built. If this fails, the script only prints a warning and the manual command.
 
 For a project on a local platform stack (`mise fullstack`), run `pnpm run bootstrap:local` instead. It runs the same steps against the local Management API (`MGMT_URL`, default `http://localhost:8080`), with a token from the local stack in `SUPABASE_ACCESS_TOKEN` and the project ref in `SUPABASE_PROJECT_REF`. It also sets `SUPABASE_MANAGEMENT_API_URL` on the Vercel project (`VERCEL_MGMT_URL` overrides the value, for example with a public tunnel URL). It skips the IPv4 add-on for local addresses. Set `SKIP_VERCEL=1` to skip every step that changes the Vercel project, and `SKIP_FUNCTIONS=1` to skip the Edge Functions.
+
+## Test matrix
+
+The dashboard leads with the **test matrix**: 18 rows (`DB-01`…`DB-05`, `API-01`…`API-04`, `TX-01`…`TX-07c`, defined in [`matrix.js`](./matrix.js)). Each row shows its id and a pass, warning, fail, skipped or manual pill, with the test and the expected result. A row passes only when every check that serves it passes; a skipped check makes the row skipped. Open a row to see its checks. The other checks are under "Supporting checks". Every check lists its rows in `matrix`, and `checks.matrix` in the JSON gives the rolled-up status of each row.
+
+| Row | Check ids | Notes |
+|---|---|---|
+| `DB-01` | `jit_postgres_login` | Pooler port 6543 as `postgres.<ref>`, token as password, `sslmode=require`, `--jit=true`; reads `public.countries` and writes inside a rolled-back transaction |
+| `DB-02` | `jit_postgres_login_session` | Same login on the session-mode port 5432 |
+| `DB-03` | `db_read_only_role` | Mints `?role=supabase_read_only_user`; the resource must allow that role (`invalid_role` fails with a hint). Reads succeed, the write fails with `42501` or `25006` |
+| `DB-04` | `jit_prisma_transaction_mode` | Real Prisma 6 client, `pgbouncer=true`. Needs `prisma generate` (runs in `postinstall`) |
+| `DB-05` | `soak_pool_token_refresh` | [`/api/soak`](#get-apisoak) |
+| `API-01` | `api_rest_graphql_rows` | REST and GraphQL rows equal the rows read with the exchanged token. A secretless project has no static `service_role` key, so the exchanged `service_role` JWT is the reference |
+| `API-02` | `api_storage_round_trip` | List, upload, download (same bytes) and delete in the private bucket `vercel-oidc-probe` |
+| `API-03` | `api_storage_s3` | S3 `ListBuckets` with SigV4; needs the legacy anon key in `SUPABASE_ANON_KEY` (warns without it) |
+| `API-04` | `api_realtime_postgres_changes` | Subscribes to inserts on `public.realtime_probe`, inserts over REST and waits 8 s for the event |
+| `TX-01` | `token_exchange_ok` | Also asserts `expires_in` ≤ 900 |
+| `TX-02` | `token_exchange_claims`, `token_exchange_signature` | Claims incl. `act.sub`, `act.iss`, `act.aud`; signature verified against `/auth/v1/.well-known/jwks.json` by `kid` (RS256 and ES256; a legacy HS256 project warns) |
+| `TX-03` | `token_exchange_ttl_bound`, `soak_exchange_near_expiry` | The exchanged token never outlives its source on every run; the 5-minutes-left exchange runs in `/api/soak` |
+| `TX-04` | `service_auth_admin_list_users` | |
+| `TX-05` | `service_edge_function` | |
+| `TX-06` | `service_edge_function_self_verify` | `verify-vercel` (`verify_jwt` off) verifies the resource token itself with `jose` |
+| `TX-07a` | `service_auth_admin_list_users`, `gateway_accepts_extra_claims` | Runs on api-gateway v1 and on v2 (through `sb-forward-traffic`). A refusal names the gateway and its `sb-gateway-version`, or Auth's own `error_code` |
+| `TX-07b` | `service_edge_function_header_echo` | A running app cannot switch `verify_jwt` (that needs a Management API token), so the same echo code is deployed twice: `echo-headers` (off) and `echo-headers-jwt` (on). The echo returns SHA-256 hashes, not the headers. A 401 without the `x-echo-function` header means the Functions ingress refused the call. v1 only |
+| `TX-07c` | none (manual) | Asking Networking for the dry-run diffs is a human step. The row lists the requests of the run (project ref, time, `sb-gateway-version`, request ids) to send them |
+
+`pnpm run bootstrap` applies `supabase/migrations/20261214000000_add-test-matrix-fixtures.sql` (sample countries, `public.realtime_probe`, the bucket) and deploys the three new Edge Functions.
+
+### `GET /api/soak`
+
+Handled by [`api/soak.js`](./api/soak.js). It streams newline-delimited JSON for up to 30 minutes (`maxDuration` 1800 in `vercel.json`; the plan must allow it). Press "Run 30-min soak" on the dashboard, or `curl -N '<url>/api/soak?minutes=2'` for a shorter run. A `pg` pool with `password: () => getIntegrationToken(...)` opens a new connection every minute and logs in; when the exchange subject token has about 5 minutes left, the run exchanges it. The last line has the `soak` data and the `soak_pool_token_refresh` and `soak_exchange_near_expiry` checks. A run shorter than the token lifetime warns. Until the soak runs, `DB-05` and `TX-03` show "Not run".
 
 ## `GET /`
 

@@ -431,3 +431,15 @@ enabled = true
 [functions.whoami-vercel]
 enabled = true
 verify_jwt = true
+
+[functions.verify-vercel]
+enabled = true
+verify_jwt = false
+
+[functions.echo-headers]
+enabled = true
+verify_jwt = false
+
+[functions.echo-headers-jwt]
+enabled = true
+verify_jwt = true

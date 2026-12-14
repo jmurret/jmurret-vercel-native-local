@@ -694,6 +694,7 @@ module.exports = {
   normalizeGatewayVersion,
   parseTargets,
   isLegacyAnonKey,
+  poolerRegion,
   runCrossTenant,
   runCrossTenantS3,
   evaluateService,

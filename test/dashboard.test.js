@@ -52,7 +52,7 @@ function loadDashboard(storage = {}) {
     await flush();
     await flush();
   }
-  return { page, store, urls, respond };
+  return { page, store, urls, respond, nodes };
 }
 
 const DIAGNOSTICS = ok({ checks: { results: [{ id: 'auth_path', group: 'path', description: 'x', status: 'pass' }] }, data: {} });
@@ -98,4 +98,35 @@ test('dashboard: an S3 error becomes a warning row', async () => {
   await respond('/api/cross-tenant', ok({ checks: { results: [] }, data: { cross_tenant: { skipped: 'not set' } } }));
   await respond('/api/cross-tenant-s3?regions=', { ok: false, status: 500, json: async () => ({ error: 'boom' }) });
   assert.deepEqual([s3Row(page).status, s3Row(page).detail], ['warn', 'Failed to load the Storage S3 check: boom']);
+});
+
+const { IDS } = require('../matrix');
+const rowsOf = (nodes) => nodes.checks.children.filter((c) => c && IDS.includes(c.id));
+
+test('the matrix ids are listed in catalog order before any data arrives, as loading', () => {
+  const { nodes } = loadDashboard();
+  const rows = rowsOf(nodes);
+  assert.deepEqual(rows.map((r) => r.id), IDS);
+  assert.ok(rows.filter((r) => r.id !== 'TX-07c').every((r) => r.className.endsWith('pending')));
+});
+
+test('a matrix row takes its status from the checks that name it; unmapped checks go under supporting checks', async () => {
+  const { nodes, respond } = loadDashboard();
+  await respond('/api/diagnostics', ok({
+    checks: {
+      results: [
+        { id: 'a', group: 'services', description: 'a', status: 'pass', matrix: ['TX-04'] },
+        { id: 'b', group: 'services', description: 'b', status: 'fail', matrix: ['TX-05'], detail: 'boom' },
+        { id: 'c', group: 'path', description: 'c', status: 'pass', matrix: [] },
+      ],
+    },
+    data: {},
+  }));
+  const byId = Object.fromEntries(rowsOf(nodes).map((r) => [r.id, r]));
+  assert.match(byId['TX-04'].className, /pass$/);
+  assert.match(byId['TX-05'].className, /fail$/);
+  assert.match(byId['TX-01'].className, /skip$/);
+  assert.match(byId['TX-07c'].className, /manual$/);
+  const supporting = nodes.checks.children.find((c) => c && c.children && c.children.some((k) => k && k.textContent === 'Supporting checks'));
+  assert.ok(supporting, 'supporting checks section');
 });

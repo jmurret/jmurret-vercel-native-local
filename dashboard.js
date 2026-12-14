@@ -1,3 +1,5 @@
+const { CATALOG, rowStatus } = require('./matrix');
+
 module.exports = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -40,6 +42,14 @@ module.exports = `<!DOCTYPE html>
     .check.skip { background: var(--skip-bg); }
     .check.pending { border-color: var(--pending); border-left-style: dashed; background: var(--pending-bg); color: #64748b; font-style: italic; }
     .pill.pending { background: var(--pending-bg); color: #64748b; border: 2px dashed var(--pending); }
+    .check.manual { border-color: #7c3aed; background: #f5f3ff; } .pill.manual { background: #ede9fe; color: #7c3aed; }
+    .check.row { padding: 12px 16px; }
+    .rowid { font-family: ui-monospace, monospace; font-size: 20px; font-weight: 700; margin-right: 10px; }
+    .rowtest { font-weight: 400; }
+    .check .expected { margin-top: 4px; font-size: 13px; color: #475569; }
+    .check details { margin-top: 8px; }
+    .check details summary { cursor: pointer; font-size: 13px; color: #475569; }
+    .check details .check { margin-top: 6px; }
     .error { color: var(--fail); }
     details { margin-top: 24px; }
     pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 6px; overflow: auto; font-size: 12px; }
@@ -50,6 +60,8 @@ module.exports = `<!DOCTYPE html>
     <h1>Supabase × Vercel secretless diagnostics</h1>
     <div class="summary" id="summary"></div>
     <span class="meta" id="meta"></span>
+    <button type="button" id="soak">Run 30-min soak</button>
+    <span class="meta" id="soak-progress"></span>
   </header>
   <main id="checks"><p class="meta">Loading…</p></main>
   <details>
@@ -57,7 +69,9 @@ module.exports = `<!DOCTYPE html>
     <pre id="raw"></pre>
   </details>
   <script>
-    const LABELS = { pass: 'Pass', warn: 'Warning', fail: 'Fail', skip: 'Skipped', pending: 'Loading' };
+    const CATALOG = ${JSON.stringify(CATALOG)};
+    ${rowStatus.toString()}
+    const LABELS = { pass: 'Pass', warn: 'Warning', fail: 'Fail', skip: 'Skipped', pending: 'Loading', manual: 'Manual' };
     const STATUSES = ['pass', 'warn', 'fail', 'skip'];
     const CROSS_TENANT_PLACEHOLDER = {
       id: 'cross_tenant', group: 'cross_tenant', description: 'Cross-tenant checks', status: 'pending', detail: 'Loading…', placeholder: true,
@@ -69,6 +83,8 @@ module.exports = `<!DOCTYPE html>
     let results = [];
     let diagnosticsResults = null;
     let crossTenantResults = [CROSS_TENANT_PLACEHOLDER];
+    let soakResults = null;
+    let networking = null;
     let s3Results = [S3_PLACEHOLDER];
     const raw = { diagnostics: null, cross_tenant: null, cross_tenant_s3: null };
     let filter = STATUSES.includes(location.hash.slice(1)) ? location.hash.slice(1) : null;
@@ -100,6 +116,38 @@ module.exports = `<!DOCTYPE html>
       render();
     }
 
+    const SOAK_NOTE = 'Not run: start the 30-minute soak.';
+
+    // One entry per row of the test matrix, in catalog order, from the results of every endpoint.
+    function matrixRows() {
+      return CATALOG.map((row) => {
+        const checks = results.filter((r) => r.matrix && r.matrix.includes(row.id));
+        const status = row.manual ? 'manual' : !diagnosticsResults ? 'pending' : rowStatus(checks.map((r) => r.status));
+        const worst = checks.find((r) => r.status === status) || checks[0];
+        const detail = worst && worst.detail
+          ? worst.detail
+          : !checks.length && status !== 'pending'
+            ? row.manual ? 'Manual: ask Networking for the v1/v2 dry-run diffs for our test project refs, with the requests listed below.' : row.soak ? SOAK_NOTE : 'No check has run for this row.'
+            : null;
+        return { ...row, status, checks, detail };
+      });
+    }
+
+    function renderRow(row) {
+      return el('div', { className: 'check row ' + row.status, id: row.id },
+        el('div', { className: 'title' },
+          el('span', {}, el('span', { className: 'rowid', textContent: row.id }), el('span', { className: 'rowtest', textContent: row.test })),
+          el('span', { className: 'pill ' + row.status, textContent: LABELS[row.status] || row.status })),
+        el('div', { className: 'expected', textContent: 'Expected: ' + row.expected }),
+        row.detail ? el('div', { className: 'detail', textContent: row.detail }) : null,
+        row.manual && networking
+          ? el('details', {}, el('summary', { textContent: 'Requests to send to Networking (' + networking.requests.length + ')' }), el('pre', { textContent: networking.report }))
+          : null,
+        row.checks.length
+          ? el('details', {}, el('summary', { textContent: row.checks.length + (row.checks.length === 1 ? ' check' : ' checks') }), ...row.checks.map(renderCheck))
+          : null);
+    }
+
     function render() {
       document.getElementById('summary').classList.toggle('filtered', Boolean(filter));
       for (const pill of document.querySelectorAll('#summary button.pill')) {
@@ -107,21 +155,22 @@ module.exports = `<!DOCTYPE html>
         pill.classList.toggle('active', active);
         pill.setAttribute('aria-pressed', String(active));
       }
+      const rows = matrixRows().filter((row) => !filter || row.status === filter || row.status === 'pending');
       const groups = new Map();
       for (const r of results) {
+        if (r.matrix && r.matrix.length) continue;
         if (filter && r.status !== filter && r.status !== 'pending') continue;
         if (!groups.has(r.group)) groups.set(r.group, []);
         groups.get(r.group).push(r);
       }
       const main = document.getElementById('checks');
-      if (!groups.size) {
-        main.replaceChildren(el('p', { className: 'meta', textContent: 'No checks match this filter.' }));
-        return;
-      }
-      main.replaceChildren(...[...groups].flatMap(([group, items]) => [
-        el('h2', { textContent: group.replace(/_/g, ' ') }),
-        ...items.map(renderCheck),
-      ]));
+      main.replaceChildren(
+        el('h2', { textContent: 'Test matrix' }),
+        ...(rows.length ? rows.map(renderRow) : [el('p', { className: 'meta', textContent: 'No test matrix rows match this filter.' })]),
+        groups.size
+          ? el('details', {}, el('summary', { textContent: 'Supporting checks' }),
+              ...[...groups].flatMap(([group, items]) => [el('h2', { textContent: group.replace(/_/g, ' ') }), ...items.map(renderCheck)]))
+          : null);
     }
 
     function pill(status, text, value, count) {
@@ -203,13 +252,13 @@ module.exports = `<!DOCTYPE html>
 
     function summarize(items) {
       const count = (status) => items.filter((r) => r.status === status).length;
-      const s = { passed: count('pass'), warned: count('warn'), failed: count('fail'), skipped: count('skip'), pending: count('pending') };
+      const s = { passed: count('pass'), warned: count('warn'), failed: count('fail'), skipped: count('skip'), pending: count('pending'), manual: count('manual') };
       s.status = s.failed ? 'fail' : s.warned ? 'warn' : 'pass';
       return s;
     }
 
     function renderSummary() {
-      const s = summarize(results);
+      const s = summarize(matrixRows());
       const pills = [
         pill(s.status, 'Overall: ' + LABELS[s.status], 'all'),
         pill('pass', s.passed + ' passed', 'pass', s.passed),
@@ -218,6 +267,7 @@ module.exports = `<!DOCTYPE html>
         pill('skip', s.skipped + ' skipped', 'skip', s.skipped),
       ];
       if (s.pending) pills.push(el('span', { className: 'pill pending', textContent: s.pending + ' loading' }));
+      if (s.manual) pills.push(el('span', { className: 'pill manual', textContent: s.manual + ' manual' }));
       document.getElementById('summary').replaceChildren(...pills);
     }
 
@@ -229,8 +279,8 @@ module.exports = `<!DOCTYPE html>
     }
 
     function update() {
-      if (!diagnosticsResults) return;
-      results = [...diagnosticsResults, ...crossTenantGroup()];
+      const diagnostics = (diagnosticsResults || []).filter((r) => !(soakResults && r.group === 'soak'));
+      results = [...diagnostics, ...crossTenantGroup(), ...(soakResults || [])];
       renderSummary();
       render();
     }
@@ -242,6 +292,7 @@ module.exports = `<!DOCTYPE html>
         document.getElementById('meta').textContent = [checks.spec, env.vercel_env, env.vercel_region, env.supabase_url_host, data.timestamp]
           .filter(Boolean).join(' · ');
         diagnosticsResults = checks.results;
+        networking = data.networking || null;
         update();
       } catch (err) {
         document.getElementById('summary').replaceChildren();
@@ -291,6 +342,50 @@ module.exports = `<!DOCTYPE html>
       if (late !== early) loadS3(late);
     }
 
+    // /api/soak streams one JSON object per line: progress lines, then the result (or an error).
+    async function runSoak() {
+      const button = document.getElementById('soak');
+      const progress = document.getElementById('soak-progress');
+      button.disabled = true;
+      let logins = 0;
+      progress.textContent = 'Soak running…';
+      const handle = (line) => {
+        if (line.type === 'progress' && line.login) {
+          logins += 1;
+          progress.textContent = 'Soak: ' + logins + ' logins, last at ' + line.login.at_s + ' s' + (line.login.ok ? '' : ' (failed)');
+        } else if (line.type === 'result') {
+          raw.soak = line.data;
+          soakResults = line.checks.results;
+          progress.textContent = 'Soak finished.';
+          update();
+        } else if (line.type === 'error') {
+          throw new Error(line.error);
+        }
+      };
+      try {
+        const res = await fetch('/api/soak', { cache: 'no-store' });
+        if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\\n');
+          buffer = lines.pop();
+          for (const line of lines) if (line.trim()) handle(JSON.parse(line));
+        }
+        if (buffer.trim()) handle(JSON.parse(buffer));
+      } catch (err) {
+        progress.textContent = 'Soak failed: ' + err.message;
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    document.getElementById('soak').addEventListener('click', runSoak);
+
     function load() {
       loadDiagnostics();
       loadCrossTenantGroup();
@@ -301,6 +396,7 @@ module.exports = `<!DOCTYPE html>
       filter = STATUSES.includes(status) ? status : null;
       render();
     });
+    update();
     load();
   </script>
 </body>

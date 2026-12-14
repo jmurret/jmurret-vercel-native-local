@@ -77,7 +77,7 @@ async function s3ListBuckets({ baseUrl, ref, s3Key, token, region, fetchImpl = f
     const res = await fetchImpl(target, { method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs) });
     const text = await res.text();
     const out = { status: res.status, region, ms: Date.now() - started };
-    if (res.ok) return { ...out, bucket_count: (text.match(/<Bucket>/g) ?? []).length };
+    if (res.status >= 200 && res.status < 300) return { ...out, bucket_count: (text.match(/<Bucket>/g) ?? []).length };
     return { ...out, error: scrub([xmlField(text, 'Code'), xmlField(text, 'Message')].filter(Boolean).join(': ') || text) };
   } catch (err) {
     return { status: null, region, error: scrub(err.message), ms: Date.now() - started };

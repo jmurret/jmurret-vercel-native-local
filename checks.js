@@ -392,8 +392,16 @@ function serviceCheck({ id, probe, description, expected, notDeployed, matrix })
       const actual = { status: r.status ?? null, ...(r.error_code && { error_code: r.error_code }), ...(r.error && { error: r.error }) };
       if (r.status === null) return fail(expected, actual, r.error);
       if (notDeployed && r.status === 404) return warn(expected, actual, notDeployed);
-      if (r.error) return fail(expected, actual, SERVICE_HINTS[r.status] ?? r.error);
-      return pass(expected, { status: r.status, ms: r.ms, ...(r.user_count !== undefined && { user_count: r.user_count }), ...(r.bucket_count !== undefined && { bucket_count: r.bucket_count }) });
+      if (r.error) {
+        // A gateway error carries sb-gateway-version and the gateway's body. An Auth error is in Auth's own format.
+        const refusal = r.error_origin === 'auth'
+          ? `Auth refused it (${r.error_code ?? 'no code'}): ${r.error}`
+          : r.error_origin === 'gateway'
+            ? `api-gateway refused it (sb-gateway-version ${r.gateway_version ?? 'unknown'}): ${r.error}`
+            : null;
+        return fail(expected, actual, refusal ?? SERVICE_HINTS[r.status] ?? r.error);
+      }
+      return pass(expected, { status: r.status, gateway_version: r.gateway_version ?? null, ms: r.ms, ...(r.user_count !== undefined && { user_count: r.user_count }), ...(r.bucket_count !== undefined && { bucket_count: r.bucket_count }) });
     },
   };
 }

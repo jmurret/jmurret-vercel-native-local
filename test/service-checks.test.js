@@ -287,3 +287,21 @@ test('the echo probes run on v1 only, and skip on v2', async () => {
   assert.match(v2.header_echo.skipped, /v1 only/);
   assert.match(v2.edge_function_self_verify.skipped, /v1 only/);
 });
+
+test('TX-07a: a refusal names the gateway and its version, or Auth and its own error code', async () => {
+  const run = (over) => check('service_auth_admin_list_users', { data: data({ v1: probes({ auth_admin_list_users: over }), v2: probes() }), ctx });
+  const gw = await run({ status: 401, gateway_version: 'v1', error_origin: 'gateway', error: 'Invalid authentication credentials' });
+  assert.equal(gw.status, 'fail');
+  assert.match(gw.detail, /api-gateway refused it \(sb-gateway-version v1\): Invalid authentication credentials/);
+  const auth = await run({ status: 403, gateway_version: 'v1', error_origin: 'auth', error_code: 'not_admin', error: 'User not allowed' });
+  assert.match(auth.detail, /Auth refused it \(not_admin\): User not allowed/);
+});
+
+test('the auth admin probe tells an Auth error body from a gateway body', async () => {
+  const answer = (body) => async () => ({ status: 401, headers: { get: () => 'v1' }, text: async () => JSON.stringify(body) });
+  const args = { baseUrl: 'https://x.supabase.co', apikey: 'k', resourceToken: 'r', exchangedToken: 'e', variant: 'v1' };
+  const auth = await runServiceProbes({ ...args, fetchImpl: answer({ code: 401, error_code: 'bad_jwt', msg: 'invalid JWT' }) });
+  assert.equal(auth.auth_admin_list_users.error_origin, 'auth');
+  const gateway = await runServiceProbes({ ...args, fetchImpl: answer({ message: 'Invalid authentication credentials' }) });
+  assert.equal(gateway.auth_admin_list_users.error_origin, 'gateway');
+});

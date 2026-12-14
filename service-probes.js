@@ -45,7 +45,9 @@ async function callService({ baseUrl, apikey, token, variant, method = 'GET', pa
     };
     if (res.status >= 200 && res.status < 300) return { ...out, parsed, text };
     const message = parsed?.msg ?? parsed?.message ?? parsed?.error_description ?? parsed?.error ?? text;
-    return { ...out, error_code: parsed?.code ?? parsed?.error_code ?? null, error: String(message).slice(0, 300) };
+    // Auth answers {code, error_code, msg}. Anything else is the gateway's own body.
+    const authFormat = typeof parsed?.error_code === 'string' && 'msg' in parsed;
+    return { ...out, error_code: parsed?.code ?? parsed?.error_code ?? null, auth_format: authFormat, error: String(message).slice(0, 300) };
   } catch (err) {
     return { status: null, gateway_version: 'unknown', error: err.message, ms: Date.now() - started };
   }
@@ -56,7 +58,7 @@ const dropBody = ({ parsed, text, ...rest }) => rest;
 // auth.admin.listUsers() is GET /auth/v1/admin/users.
 async function authAdminListUsers(args) {
   const r = await callService({ ...args, path: '/auth/v1/admin/users?per_page=1' });
-  if (r.error) return r;
+  if (r.error) return { ...r, error_origin: r.status !== null && r.auth_format ? 'auth' : 'gateway' };
   const ok = Array.isArray(r.parsed?.users);
   return { ...dropBody(r), ...(ok ? { user_count: r.parsed.users.length } : { error: 'response has no users array' }) };
 }

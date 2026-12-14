@@ -130,15 +130,18 @@ const xdata = (exchange, claims = { act: { sub: 'owner:t:project:p:environment:p
   oidcData({ server_credential: { auth_path: 'vercel_oidc_marketplace', resource_token: { claims: { role: 'service_role', ...claims } } }, token_exchange: exchange });
 const GOOD = {
   status: 200, ms: 40, project_ref: REF, token_type: 'Bearer', issued_token_type: 'urn:ietf:params:oauth:token-type:access_token',
-  expires_in: 900, project_refs: [REF],
+  expires_in: 900,
   claims: { iss: 'supabase', ref: REF, role: 'service_role', act: { sub: 'owner:t:project:p:environment:production' }, environment: 'production' },
 };
 
+test('token_exchange_claims fails when the ref claim is another project', async () => {
+  const other = await check('token_exchange_claims', { data: xdata({ ...GOOD, claims: { ...GOOD.claims, ref: 'zzzzzzzzzzzzzzzzzzzz' } }), ctx });
+  assert.equal(other.status, 'fail');
+  assert.match(other.detail, /ref/);
+});
+
 test('token_exchange_ok passes on a well-formed response and fails on a wrong shape', async () => {
   assert.equal((await check('token_exchange_ok', { data: xdata(GOOD), ctx })).status, 'pass');
-  const other = await check('token_exchange_ok', { data: xdata({ ...GOOD, project_refs: ['zzzzzzzzzzzzzzzzzzzz'] }), ctx });
-  assert.equal(other.status, 'fail');
-  assert.match(other.detail, /project_refs/);
   const type = await check('token_exchange_ok', { data: xdata({ ...GOOD, token_type: 'mac' }), ctx });
   assert.equal(type.status, 'fail');
 });

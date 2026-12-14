@@ -278,7 +278,6 @@ async function exchangeResourceToken(subjectToken, ref = SUPABASE_URL_INFO.proje
         token_type: body.token_type ?? null,
         issued_token_type: body.issued_token_type ?? null,
         expires_in: body.expires_in ?? null,
-        project_refs: body.project_refs ?? null,
         jwt_header: jwtHeader(token),
         claims: safeClaims(decodeJwt(token)),
       },

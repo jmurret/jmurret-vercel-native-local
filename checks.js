@@ -273,12 +273,10 @@ const EXCHANGE_CHECKS = [
         (x.status === 400 && /grant_type: Invalid option/i.test(x.error ?? '') && !/token-exchange/.test(x.error ?? ''));
       if (grantUnsupported) return warn(expected, actual, FLAG_OFF);
       if (x.status !== 200 || x.error) return fail(expected, actual, EXCHANGE_HINTS[x.error_code] ?? x.error);
-      const refs = Array.isArray(x.project_refs) ? x.project_refs : null;
       const problems = [];
       if (String(x.token_type ?? '').toLowerCase() !== 'bearer') problems.push(`token_type is ${x.token_type ?? 'missing'}, not Bearer`);
       if (x.issued_token_type !== ACCESS_TOKEN_TYPE) problems.push(`issued_token_type is ${x.issued_token_type ?? 'missing'}`);
-      if (x.project_ref && !(refs?.length === 1 && refs[0] === x.project_ref)) problems.push(`project_refs is ${JSON.stringify(refs)}, not [${x.project_ref}]`);
-      const result = { status: x.status, token_type: x.token_type, issued_token_type: x.issued_token_type, expires_in: x.expires_in, project_refs: refs, ms: x.ms };
+      const result = { status: x.status, token_type: x.token_type, issued_token_type: x.issued_token_type, expires_in: x.expires_in, ms: x.ms };
       return problems.length ? fail(expected, result, problems.join('; ')) : pass(expected, result);
     },
   },

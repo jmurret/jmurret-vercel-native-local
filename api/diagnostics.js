@@ -1,6 +1,7 @@
 const dns = require('node:dns');
 const { runChecks } = require('../checks');
 const { runServiceProbes } = require('../service-probes');
+const { runPrismaProbe } = require('../prisma-probe');
 const {
   JIT_ROLE,
   SUPABASE_URL,
@@ -185,7 +186,7 @@ async function runDiagnostics(req) {
   const isOidcPath = server.info.auth_path === 'vercel_oidc_marketplace';
   // Auth admin and Edge Functions with verify_jwt on need the exchanged token, so exchange before the probes.
   const exchange = await exchangeResourceToken(resourceToken);
-  const [v1, v2, jitApi, jitApiDefaultRole, jitLogin, jitLoginSession, jitLoginNoJit, readOnlyLogin, directLogin, endUser] = await Promise.all([
+  const [v1, v2, jitApi, jitApiDefaultRole, jitLogin, jitLoginSession, jitLoginNoJit, readOnlyLogin, prismaProbe, directLogin, endUser] = await Promise.all([
     gatewayProbes(server, makeClient, skipped, 'v1', exchange.token),
     gatewayProbes(server, gatewayClientFactory('v2'), skipped, 'v2', exchange.token),
     jitToken ? requestJitAccess(jitToken) : noJitToken,
@@ -195,6 +196,7 @@ async function runDiagnostics(req) {
     jitToken ? loginPooler(jitToken, '--jit=true', undefined, undefined, undefined, { port: POOLER_SESSION_PORT }) : noJitToken,
     jitToken ? loginPooler(jitToken) : noJitToken,
     readOnly.token ? loginPooler(readOnly.token, '--jit=true', undefined, undefined, undefined, { role: READ_ONLY_ROLE, queries: readWrite }) : noJitTokenResult(readOnly),
+    jitToken ? runPrismaProbe({ token: jitToken }) : noJitToken,
     jitToken && directHost ? loginDirect(jitToken, directHost) : noJitToken,
     describeEndUser(req),
   ]);
@@ -227,6 +229,7 @@ async function runDiagnostics(req) {
       postgres_login: jitLogin,
       postgres_login_session: jitLoginSession,
       postgres_login_no_jit: jitLoginNoJit,
+      prisma_transaction_mode: prismaProbe,
       direct_login: directLogin,
     },
     db_read_only: { resource_token: readOnly.info, login: readOnlyLogin },

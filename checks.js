@@ -1113,6 +1113,24 @@ const CHECKS = [
     },
   },
   {
+    id: 'jit_prisma_transaction_mode',
+    group: 'jit',
+    matrix: ['DB-04'],
+    description: `Prisma through the pooler in transaction mode (port 6543, &pgbouncer=true) with the JIT token as the password runs queries as ${JIT_ROLE}`,
+    run: (c) => {
+      const s = needJitToken(c);
+      if (s) return s;
+      const r = c.jit?.prisma_transaction_mode;
+      const expected = `queries succeed as ${JIT_ROLE}`;
+      if (!r) return skip('Prisma was not run.');
+      if (r.skipped) return skip(r.skipped);
+      if (r.error) return fail(expected, { endpoint: r.endpoint, error: r.error, code: r.code ?? null }, JIT_HINT);
+      const actual = { endpoint: r.endpoint, current_user: r.current_user, row_count: r.row_count, queries: r.queries, ms: r.ms };
+      if (r.current_user !== JIT_ROLE) return fail(expected, actual);
+      return r.consistent === false ? fail(expected, actual, 'Two reads of the same table returned different counts.') : pass(expected, actual);
+    },
+  },
+  {
     id: 'db_read_only_role',
     group: 'jit',
     matrix: ['DB-03'],

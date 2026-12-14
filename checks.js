@@ -72,9 +72,10 @@ async function fetchJwks(url, fetchImpl, now) {
   return keys || [];
 }
 
-async function verifySignature(token, iss, fetchImpl, now) {
+// Verifies the RS256 or ES256 signature of a JWT against the keys at jwksUrl, picked by kid.
+async function verifySignature(token, jwksUrl, fetchImpl, now) {
   const header = decodeJwtPart(token, 0);
-  const url = `${iss}/jwks.json`;
+  const url = jwksUrl;
   let keys = await fetchJwks(url, fetchImpl, now);
   let jwk = keys.find((k) => k.kid === header.kid);
   if (!jwk) {
@@ -83,17 +84,18 @@ async function verifySignature(token, iss, fetchImpl, now) {
     keys = await fetchJwks(url, fetchImpl, now);
     jwk = keys.find((k) => k.kid === header.kid);
   }
+  const expected = `valid ${header.alg} signature`;
   if (!jwk) return fail(`kid in ${url}`, header.kid, 'No published key matches the token kid.');
   const [h, p, s] = token.split('.');
-  const ok = crypto.verify(
-    'RSA-SHA256',
-    Buffer.from(`${h}.${p}`),
-    crypto.createPublicKey({ key: jwk, format: 'jwk' }),
-    Buffer.from(s, 'base64url')
-  );
+  const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+  const data = Buffer.from(`${h}.${p}`);
+  const sig = Buffer.from(s, 'base64url');
+  const ok = header.alg === 'ES256'
+    ? crypto.verify('sha256', data, { key, dsaEncoding: 'ieee-p1363' }, sig)
+    : crypto.verify('RSA-SHA256', data, key, sig);
   return ok
-    ? pass('valid RS256 signature', 'valid', `Verified with kid ${header.kid} from ${url}.`)
-    : fail('valid RS256 signature', 'invalid', `Signature does not verify against kid ${header.kid}.`);
+    ? pass(expected, 'valid', `Verified with kid ${header.kid} from ${url}.`)
+    : fail(expected, 'invalid', `Signature does not verify against kid ${header.kid}.`);
 }
 
 function isSecretValue(value) {
@@ -128,6 +130,7 @@ function buildContext(data, ctx, env, nowMs) {
     resHeader: sc.resource_token?.jwt_header ?? null,
     res: resRaw ?? sc.resource_token?.claims ?? null,
     resourceToken: ctx?.resourceToken ?? null,
+    exchangedToken: ctx?.exchangedToken ?? null,
     db: sc.database_identity ?? null,
     url: data.environment?.supabase_url ?? null,
     controls: sc.controls ?? null,
@@ -248,6 +251,7 @@ const EXCHANGE_HINTS = {
 const FLAG_OFF = 'The token-exchange grant is off (enableOAuthTokenExchange). Auth admin and Edge Functions with verify_jwt on cannot accept the Vercel token until it is on.';
 const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token';
 const EXCHANGE_MAX_TTL_S = 15 * 60;
+const EXCHANGE_TTL_SLACK_S = 2;
 
 const needExchange = (c) => {
   const s = needResource(c);
@@ -311,6 +315,50 @@ const EXCHANGE_CHECKS = [
       if (wrong.length) return fail(expected, actual, `Unexpected: ${wrong.join(', ')}.`);
       if (missing.length) return warn(expected, actual, `Missing claims: ${missing.join(', ')}.`);
       return pass(expected, actual);
+    },
+  },
+  {
+    id: 'token_exchange_signature',
+    group: 'token_exchange',
+    matrix: ['TX-02'],
+    description: "The exchanged token verifies with the project's signing key, found by its kid in <SUPABASE_URL>/auth/v1/.well-known/jwks.json",
+    run: async (c, { fetchImpl }) => {
+      const s = needExchange(c);
+      if (s) return s;
+      const x = c.exchange;
+      if (x.status !== 200 || x.error) return skip('No token was exchanged.');
+      if (!c.exchangedToken) return skip('Raw exchanged token unavailable.');
+      if (!c.url?.host) return skip('SUPABASE_URL is not valid.');
+      const header = decodeJwtPart(c.exchangedToken, 0) ?? {};
+      const expected = "valid signature for a kid in the project's JWKS";
+      if (header.alg === 'HS256') {
+        return warn(expected, { alg: header.alg, kid: header.kid ?? null }, 'The project signs with the legacy JWT secret, which has no public key, so the signature cannot be verified here. Rotate to asymmetric signing keys.');
+      }
+      if (!['RS256', 'ES256'].includes(header.alg) || !header.kid) return fail(expected, { alg: header.alg ?? null, kid: header.kid ?? null }, 'The token needs an RS256 or ES256 alg and a kid.');
+      try {
+        return await verifySignature(c.exchangedToken, `https://${c.url.host}/auth/v1/.well-known/jwks.json`, fetchImpl, c.nowMs);
+      } catch (err) {
+        return fail(expected, null, err.message);
+      }
+    },
+  },
+  {
+    id: 'token_exchange_ttl_bound',
+    group: 'token_exchange',
+    matrix: ['TX-03'],
+    description: 'The exchanged token never outlives the resource token it was exchanged for',
+    run: (c) => {
+      const s = needExchange(c);
+      if (s) return s;
+      const x = c.exchange;
+      if (x.status !== 200 || x.error) return skip('No token was exchanged.');
+      const exchangedExp = x.claims?.exp;
+      const subjectExp = c.res.exp;
+      if (typeof exchangedExp !== 'number' || typeof subjectExp !== 'number') return warn('exchanged exp <= resource token exp', { exchanged_exp: exchangedExp ?? null, subject_exp: subjectExp ?? null }, 'exp is missing from one of the tokens.');
+      const actual = { exchanged_exp: exchangedExp, subject_exp: subjectExp, over_s: Math.max(0, exchangedExp - subjectExp) };
+      return exchangedExp <= subjectExp + EXCHANGE_TTL_SLACK_S
+        ? pass('exchanged exp <= resource token exp', actual)
+        : fail('exchanged exp <= resource token exp', actual, `The exchanged token outlives its source by ${actual.over_s}s.`);
     },
   },
 ];
@@ -773,7 +821,7 @@ const CHECKS = [
       if (!RESOURCE_ISS_RE.test(c.res.iss || '')) return skip('iss is not a Vercel integration issuer; not fetching its JWKS.');
       if (c.resHeader?.alg !== 'RS256' || !c.resHeader?.kid) return fail('RS256 with kid', c.resHeader);
       try {
-        return await verifySignature(c.resourceToken, c.res.iss, fetchImpl, c.nowMs);
+        return await verifySignature(c.resourceToken, `${c.res.iss}/jwks.json`, fetchImpl, c.nowMs);
       } catch (err) {
         return fail('valid RS256 signature', null, err.message);
       }

@@ -186,3 +186,59 @@ test('token_exchange_claims fails when act.iss or act.aud is missing', async () 
   assert.match(r.detail, /act\.iss/);
   assert.match(r.detail, /act\.aud/);
 });
+
+const crypto = require('node:crypto');
+const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+
+function signedJwt(alg, kid = 'k1') {
+  const { publicKey, privateKey } = alg === 'ES256'
+    ? crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' })
+    : crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const body = `${b64({ alg, kid, typ: 'JWT' })}.${b64({ iss: 'supabase', exp: 2000 })}`;
+  const sig = alg === 'ES256'
+    ? crypto.sign('sha256', Buffer.from(body), { key: privateKey, dsaEncoding: 'ieee-p1363' })
+    : crypto.sign('RSA-SHA256', Buffer.from(body), privateKey);
+  const jwks = { keys: [{ ...publicKey.export({ format: 'jwk' }), kid, alg }] };
+  return { token: `${body}.${sig.toString('base64url')}`, jwks };
+}
+const jwksFetch = (jwks, urls = []) => async (url) => {
+  urls.push(url);
+  return { ok: true, status: 200, json: async () => jwks, headers: { get: () => null } };
+};
+
+test('token_exchange_signature verifies ES256 and RS256 tokens against the project JWKS', async () => {
+  for (const alg of ['ES256', 'RS256']) {
+    // The JWKS cache is per URL, so each algorithm needs its own kid.
+    const { token, jwks } = signedJwt(alg, `kid-${alg}`);
+    const urls = [];
+    const r = await check('token_exchange_signature', { data: xdata(GOOD), ctx: { ...ctx, exchangedToken: token }, fetchImpl: jwksFetch(jwks, urls) });
+    assert.equal(r.status, 'pass', alg);
+    assert.equal(urls[0], `https://${REF}.supabase.co/auth/v1/.well-known/jwks.json`);
+  }
+});
+
+test('token_exchange_signature fails on a tampered token and on an unknown kid, warns on HS256', async () => {
+  const { token, jwks } = signedJwt('ES256');
+  const [h, p, s] = token.split('.');
+  const tampered = `${h}.${b64({ iss: 'supabase', exp: 9999 })}.${s}`;
+  const bad = await check('token_exchange_signature', { data: xdata(GOOD), ctx: { ...ctx, exchangedToken: tampered }, fetchImpl: jwksFetch(jwks) });
+  assert.equal(bad.status, 'fail');
+  const other = signedJwt('ES256', 'other-kid');
+  const unknown = await check('token_exchange_signature', { data: xdata(GOOD), ctx: { ...ctx, exchangedToken: other.token }, fetchImpl: jwksFetch(jwks) });
+  assert.equal(unknown.status, 'fail');
+  assert.match(unknown.detail, /kid/);
+  const hs = `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({})}.x`;
+  const legacy = await check('token_exchange_signature', { data: xdata(GOOD), ctx: { ...ctx, exchangedToken: hs } });
+  assert.equal(legacy.status, 'warn');
+  assert.equal((await check('token_exchange_signature', { data: xdata({ status: 400, error: 'x' }), ctx })).status, 'skip');
+});
+
+test('token_exchange_ttl_bound fails when the exchanged token outlives the resource token', async () => {
+  const withExp = (exchanged) => xdata({ ...GOOD, claims: { ...GOOD.claims, exp: exchanged } }, { act: { sub: 's' }, environment: 'production', exp: 1000 });
+  assert.equal((await check('token_exchange_ttl_bound', { data: withExp(1000), ctx })).status, 'pass');
+  assert.equal((await check('token_exchange_ttl_bound', { data: withExp(400), ctx })).status, 'pass');
+  const over = await check('token_exchange_ttl_bound', { data: withExp(1500), ctx });
+  assert.equal(over.status, 'fail');
+  assert.match(over.detail, /500s/);
+  assert.equal((await check('token_exchange_ttl_bound', { data: xdata(GOOD), ctx })).status, 'warn');
+});

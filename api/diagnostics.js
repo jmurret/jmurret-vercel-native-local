@@ -224,7 +224,7 @@ async function runDiagnostics(req) {
     token_exchange: exchange.info,
     end_user: endUser,
   };
-  const checks = await runChecks(data, server.ctx, { exclude: ['cross_tenant'] });
+  const checks = await runChecks(data, { ...server.ctx, exchangedToken: exchange.token }, { exclude: ['cross_tenant'] });
   return { data, checks };
 }
 

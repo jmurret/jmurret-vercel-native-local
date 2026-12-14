@@ -10,6 +10,7 @@
     "bootstrap": "bash scripts/bootstrap.sh",
     "bootstrap:local": "bash scripts/bootstrap-local.sh",
     "enable-jit": "bash scripts/enable-jit.sh",
+    "enable-graphql": "bash scripts/enable-graphql.sh",
     "deploy-functions": "bash scripts/deploy-functions.sh",
     "postinstall": "prisma generate"
   },

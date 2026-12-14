@@ -9,6 +9,7 @@
 #           VERCEL_INTEGRATION_ID, VERCEL_INTEGRATION_INSTALLATION_ID and SUPABASE_RESOURCE_ID, and pulls a new .env.local.
 #   Step 2  Applies supabase/migrations, unless public.whoami_vercel(), public.countries and public.realtime_probe exist.
 #   Step 3  Deploys supabase/functions with scripts/deploy-functions.sh (SKIP_FUNCTIONS=1 skips this).
+#   Step 3b Offers to enable the pg_graphql extension (the GraphQL half of API-01) with scripts/enable-graphql.sh.
 #   Step 4  Offers to enable the IPv4 add-on when db.<project host> has no A record. Skipped for local addresses.
 #   Step 5  Enables JIT with scripts/enable-jit.sh.
 #   Step 6  Sets SUPABASE_ANON_KEY to the legacy anon key of the project and asks for optional CROSS_TENANT_TARGETS.
@@ -184,6 +185,12 @@ if [ -n "${SKIP_FUNCTIONS:-}" ]; then
   echo "SKIP_FUNCTIONS is set. Skipped." >&2
 elif ! MGMT_URL="$mgmt" bash scripts/deploy-functions.sh "$ref"; then
   echo "WARNING: Edge Functions not deployed. Fix the error above and run pnpm run deploy-functions." >&2
+fi
+
+echo >&2
+echo "==> Step 3b: pg_graphql extension" >&2
+if ! SUPABASE_PROJECT_REF="$ref" MGMT_URL="$mgmt" bash scripts/enable-graphql.sh; then
+  echo "WARNING: pg_graphql not enabled. Fix the error above and run pnpm run enable-graphql." >&2
 fi
 
 # The project URL comes from SUPABASE_URL or from the pulled .env.local. It may be empty.

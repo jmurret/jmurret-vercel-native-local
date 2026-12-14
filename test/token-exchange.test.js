@@ -24,7 +24,7 @@ test('sends an RFC 8693 form request to the management API without credentials',
   const access = jwt({ iss: 'supabase', ref: 'abcdefghijklmnopqrst', role: 'service_role', environment: 'production', act: { sub: 's' } });
   const body = { access_token: access, token_type: 'Bearer', issued_token_type: 'urn:ietf:params:oauth:token-type:access_token', expires_in: 900, project_refs: ['abcdefghijklmnopqrst'] };
   const { result, calls } = await withFetch(new Response(JSON.stringify(body), { status: 200 }), () => exchangeResourceToken('subject-jwt'));
-  assert.equal(calls[0].url, 'https://api.supabase.com/v1/oauth/token');
+  assert.equal(calls[0].url, 'https://api.supabase.com/v1/projects/abcdefghijklmnopqrst/oauth/token');
   assert.equal(calls[0].init.method, 'POST');
   assert.equal(calls[0].init.headers['content-type'], 'application/x-www-form-urlencoded');
   assert.equal(calls[0].init.headers.authorization, undefined);

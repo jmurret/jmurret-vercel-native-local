@@ -244,15 +244,15 @@ async function resolveJitCredential(server) {
 const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
 const JWT_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:jwt';
 
-// RFC 8693 token exchange (POST <management api>/v1/oauth/token). Trades the default-role (service_role) resource
+// RFC 8693 token exchange (POST <management api>/v1/projects/<ref>/oauth/token). Trades the default-role (service_role) resource
 // token for a short-lived JWT signed with the project's own key, which Auth admin and Edge Functions accept. It
 // needs no client credentials. Never throws and never returns the subject token.
 async function exchangeResourceToken(subjectToken, ref = SUPABASE_URL_INFO.project_ref) {
   const { management_api: mgmt } = SUPABASE_URL_INFO;
   if (!subjectToken) return { info: { skipped: 'no resource token' } };
-  if (!mgmt) return { info: { skipped: 'Supabase URL is not a <ref>.supabase.co host' } };
+  if (!mgmt || !ref) return { info: { skipped: 'Supabase URL is not a <ref>.supabase.co host' } };
   const started = Date.now();
-  const endpoint = `${mgmt}/v1/oauth/token`;
+  const endpoint = `${mgmt}/v1/projects/${encodeURIComponent(ref)}/oauth/token`;
   try {
     const res = await fetch(endpoint, {
       method: 'POST',

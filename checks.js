@@ -259,7 +259,7 @@ const EXCHANGE_CHECKS = [
   {
     id: 'token_exchange_ok',
     group: 'token_exchange',
-    description: 'POST /v1/oauth/token (RFC 8693 token exchange) trades the resource token for a project-signed JWT',
+    description: 'POST /v1/projects/<ref>/oauth/token (RFC 8693 token exchange) trades the resource token for a project-signed JWT',
     run: (c) => {
       const s = needExchange(c);
       if (s) return s;

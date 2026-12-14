@@ -131,7 +131,7 @@ const xdata = (exchange, claims = { act: { sub: 'owner:t:project:p:environment:p
 const GOOD = {
   status: 200, ms: 40, project_ref: REF, token_type: 'Bearer', issued_token_type: 'urn:ietf:params:oauth:token-type:access_token',
   expires_in: 900,
-  claims: { iss: 'supabase', ref: REF, role: 'service_role', act: { sub: 'owner:t:project:p:environment:production' }, environment: 'production' },
+  claims: { iss: 'supabase', ref: REF, role: 'service_role', act: { sub: 'owner:t:project:p:environment:production', iss: 'https://oidc.vercel.com/t', aud: REF }, environment: 'production' },
 };
 
 test('token_exchange_claims fails when the ref claim is another project', async () => {
@@ -144,6 +144,9 @@ test('token_exchange_ok passes on a well-formed response and fails on a wrong sh
   assert.equal((await check('token_exchange_ok', { data: xdata(GOOD), ctx })).status, 'pass');
   const type = await check('token_exchange_ok', { data: xdata({ ...GOOD, token_type: 'mac' }), ctx });
   assert.equal(type.status, 'fail');
+  const long = await check('token_exchange_ok', { data: xdata({ ...GOOD, expires_in: 901 }), ctx });
+  assert.equal(long.status, 'fail');
+  assert.match(long.detail, /expires_in/);
 });
 
 test('token_exchange_ok: invalid_grant fails with a hint, a flag-off 404 warns, a network error fails', async () => {
@@ -174,4 +177,12 @@ test('token_exchange_claims compares the exchanged token with the resource token
   const long = await check('token_exchange_claims', { data: xdata({ ...GOOD, expires_in: 3600 }), ctx });
   assert.match(long.detail, /expires_in/);
   assert.equal((await check('token_exchange_claims', { data: xdata({ status: 400, error: 'x' }), ctx })).status, 'skip');
+});
+
+test('token_exchange_claims fails when act.iss or act.aud is missing', async () => {
+  const act = { sub: 'owner:t:project:p:environment:production' };
+  const r = await check('token_exchange_claims', { data: xdata({ ...GOOD, claims: { ...GOOD.claims, act } }), ctx });
+  assert.equal(r.status, 'fail');
+  assert.match(r.detail, /act\.iss/);
+  assert.match(r.detail, /act\.aud/);
 });

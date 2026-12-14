@@ -1,3 +1,5 @@
+const { CATALOG, rowStatus } = require('./matrix');
+
 module.exports = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -40,6 +42,14 @@ module.exports = `<!DOCTYPE html>
     .check.skip { background: var(--skip-bg); }
     .check.pending { border-color: var(--pending); border-left-style: dashed; background: var(--pending-bg); color: #64748b; font-style: italic; }
     .pill.pending { background: var(--pending-bg); color: #64748b; border: 2px dashed var(--pending); }
+    .check.manual { border-color: #7c3aed; background: #f5f3ff; } .pill.manual { background: #ede9fe; color: #7c3aed; }
+    .check.row { padding: 12px 16px; }
+    .rowid { font-family: ui-monospace, monospace; font-size: 20px; font-weight: 700; margin-right: 10px; }
+    .rowtest { font-weight: 400; }
+    .check .expected { margin-top: 4px; font-size: 13px; color: #475569; }
+    .check details { margin-top: 8px; }
+    .check details summary { cursor: pointer; font-size: 13px; color: #475569; }
+    .check details .check { margin-top: 6px; }
     .error { color: var(--fail); }
     details { margin-top: 24px; }
     pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 6px; overflow: auto; font-size: 12px; }
@@ -57,7 +67,9 @@ module.exports = `<!DOCTYPE html>
     <pre id="raw"></pre>
   </details>
   <script>
-    const LABELS = { pass: 'Pass', warn: 'Warning', fail: 'Fail', skip: 'Skipped', pending: 'Loading' };
+    const CATALOG = ${JSON.stringify(CATALOG)};
+    ${rowStatus.toString()}
+    const LABELS = { pass: 'Pass', warn: 'Warning', fail: 'Fail', skip: 'Skipped', pending: 'Loading', manual: 'Manual' };
     const STATUSES = ['pass', 'warn', 'fail', 'skip'];
     const CROSS_TENANT_PLACEHOLDER = {
       id: 'cross_tenant', group: 'cross_tenant', description: 'Cross-tenant checks', status: 'pending', detail: 'Loading…', placeholder: true,
@@ -100,6 +112,35 @@ module.exports = `<!DOCTYPE html>
       render();
     }
 
+    const SOAK_NOTE = 'Not run: start the 30-minute soak.';
+
+    // One entry per row of the test matrix, in catalog order, from the results of every endpoint.
+    function matrixRows() {
+      return CATALOG.map((row) => {
+        const checks = results.filter((r) => r.matrix && r.matrix.includes(row.id));
+        const status = row.manual ? 'manual' : !diagnosticsResults ? 'pending' : rowStatus(checks.map((r) => r.status));
+        const worst = checks.find((r) => r.status === status) || checks[0];
+        const detail = worst && worst.detail
+          ? worst.detail
+          : !checks.length && status !== 'pending'
+            ? row.manual ? 'Manual: ask Networking for the dry-run diffs.' : row.soak ? SOAK_NOTE : 'No check has run for this row.'
+            : null;
+        return { ...row, status, checks, detail };
+      });
+    }
+
+    function renderRow(row) {
+      return el('div', { className: 'check row ' + row.status, id: row.id },
+        el('div', { className: 'title' },
+          el('span', {}, el('span', { className: 'rowid', textContent: row.id }), el('span', { className: 'rowtest', textContent: row.test })),
+          el('span', { className: 'pill ' + row.status, textContent: LABELS[row.status] || row.status })),
+        el('div', { className: 'expected', textContent: 'Expected: ' + row.expected }),
+        row.detail ? el('div', { className: 'detail', textContent: row.detail }) : null,
+        row.checks.length
+          ? el('details', {}, el('summary', { textContent: row.checks.length + (row.checks.length === 1 ? ' check' : ' checks') }), ...row.checks.map(renderCheck))
+          : null);
+    }
+
     function render() {
       document.getElementById('summary').classList.toggle('filtered', Boolean(filter));
       for (const pill of document.querySelectorAll('#summary button.pill')) {
@@ -107,21 +148,22 @@ module.exports = `<!DOCTYPE html>
         pill.classList.toggle('active', active);
         pill.setAttribute('aria-pressed', String(active));
       }
+      const rows = matrixRows().filter((row) => !filter || row.status === filter || row.status === 'pending');
       const groups = new Map();
       for (const r of results) {
+        if (r.matrix && r.matrix.length) continue;
         if (filter && r.status !== filter && r.status !== 'pending') continue;
         if (!groups.has(r.group)) groups.set(r.group, []);
         groups.get(r.group).push(r);
       }
       const main = document.getElementById('checks');
-      if (!groups.size) {
-        main.replaceChildren(el('p', { className: 'meta', textContent: 'No checks match this filter.' }));
-        return;
-      }
-      main.replaceChildren(...[...groups].flatMap(([group, items]) => [
-        el('h2', { textContent: group.replace(/_/g, ' ') }),
-        ...items.map(renderCheck),
-      ]));
+      main.replaceChildren(
+        el('h2', { textContent: 'Test matrix' }),
+        ...(rows.length ? rows.map(renderRow) : [el('p', { className: 'meta', textContent: 'No test matrix rows match this filter.' })]),
+        groups.size
+          ? el('details', {}, el('summary', { textContent: 'Supporting checks' }),
+              ...[...groups].flatMap(([group, items]) => [el('h2', { textContent: group.replace(/_/g, ' ') }), ...items.map(renderCheck)]))
+          : null);
     }
 
     function pill(status, text, value, count) {
@@ -203,13 +245,13 @@ module.exports = `<!DOCTYPE html>
 
     function summarize(items) {
       const count = (status) => items.filter((r) => r.status === status).length;
-      const s = { passed: count('pass'), warned: count('warn'), failed: count('fail'), skipped: count('skip'), pending: count('pending') };
+      const s = { passed: count('pass'), warned: count('warn'), failed: count('fail'), skipped: count('skip'), pending: count('pending'), manual: count('manual') };
       s.status = s.failed ? 'fail' : s.warned ? 'warn' : 'pass';
       return s;
     }
 
     function renderSummary() {
-      const s = summarize(results);
+      const s = summarize(matrixRows());
       const pills = [
         pill(s.status, 'Overall: ' + LABELS[s.status], 'all'),
         pill('pass', s.passed + ' passed', 'pass', s.passed),
@@ -218,6 +260,7 @@ module.exports = `<!DOCTYPE html>
         pill('skip', s.skipped + ' skipped', 'skip', s.skipped),
       ];
       if (s.pending) pills.push(el('span', { className: 'pill pending', textContent: s.pending + ' loading' }));
+      if (s.manual) pills.push(el('span', { className: 'pill manual', textContent: s.manual + ' manual' }));
       document.getElementById('summary').replaceChildren(...pills);
     }
 
@@ -229,8 +272,7 @@ module.exports = `<!DOCTYPE html>
     }
 
     function update() {
-      if (!diagnosticsResults) return;
-      results = [...diagnosticsResults, ...crossTenantGroup()];
+      results = [...(diagnosticsResults || []), ...crossTenantGroup()];
       renderSummary();
       render();
     }
@@ -301,6 +343,7 @@ module.exports = `<!DOCTYPE html>
       filter = STATUSES.includes(status) ? status : null;
       render();
     });
+    update();
     load();
   </script>
 </body>

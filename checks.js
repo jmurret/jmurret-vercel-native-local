@@ -4,6 +4,7 @@ const {
   SERVICES: CROSS_TENANT_SERVICES, JIT_PROBES, evaluateService, describeVariants, evaluateJitProbe, gatewayCoverage,
 } = require('./cross-tenant');
 const { FORWARD_HEADER, VARIANTS, notForwardedReason, isForwarded, worstStatus } = require('./gateway-variants');
+const { rollupMatrix } = require('./matrix');
 
 // Expectations from "Vercel Marketplace OIDC" (Vercel OIDC secretless spec, Nov 18).
 const SPEC = 'Vercel Marketplace OIDC (spec updated Nov 18)';
@@ -259,6 +260,7 @@ const EXCHANGE_CHECKS = [
   {
     id: 'token_exchange_ok',
     group: 'token_exchange',
+    matrix: ['TX-01'],
     description: 'POST /v1/projects/<ref>/oauth/token (RFC 8693 token exchange) trades the resource token for a project-signed JWT',
     run: (c) => {
       const s = needExchange(c);
@@ -276,6 +278,7 @@ const EXCHANGE_CHECKS = [
       const problems = [];
       if (String(x.token_type ?? '').toLowerCase() !== 'bearer') problems.push(`token_type is ${x.token_type ?? 'missing'}, not Bearer`);
       if (x.issued_token_type !== ACCESS_TOKEN_TYPE) problems.push(`issued_token_type is ${x.issued_token_type ?? 'missing'}`);
+      if (typeof x.expires_in !== 'number' || x.expires_in > EXCHANGE_MAX_TTL_S) problems.push(`expires_in is ${x.expires_in ?? 'missing'}, not ${EXCHANGE_MAX_TTL_S} or less`);
       const result = { status: x.status, token_type: x.token_type, issued_token_type: x.issued_token_type, expires_in: x.expires_in, ms: x.ms };
       return problems.length ? fail(expected, result, problems.join('; ')) : pass(expected, result);
     },
@@ -283,6 +286,7 @@ const EXCHANGE_CHECKS = [
   {
     id: 'token_exchange_claims',
     group: 'token_exchange',
+    matrix: ['TX-02'],
     description: 'The exchanged token is signed by the project (iss supabase), has the ref, role service_role, act and environment of the resource token, and lives at most 15 minutes',
     run: (c) => {
       const s = needExchange(c);
@@ -295,11 +299,14 @@ const EXCHANGE_CHECKS = [
         ref: c.url?.project_ref ?? x.project_ref ?? null,
         role: EXPECTED_ROLE,
         'act.sub': c.res.act?.sub ?? null,
+        'act.iss': c.res.act?.iss ?? null,
+        'act.aud': c.res.act?.aud ?? null,
         environment: c.res.environment ?? null,
       };
-      const actual = { iss: claims.iss ?? null, ref: claims.ref ?? null, role: claims.role ?? null, 'act.sub': claims.act?.sub ?? null, environment: claims.environment ?? null, expires_in: x.expires_in ?? null };
-      const wrong = Object.keys(expected).filter((k) => expected[k] !== null && expected[k] !== actual[k]);
-      const missing = ['act.sub', 'environment'].filter((k) => !actual[k]);
+      const actual = { iss: claims.iss ?? null, ref: claims.ref ?? null, role: claims.role ?? null, 'act.sub': claims.act?.sub ?? null, 'act.iss': claims.act?.iss ?? null, 'act.aud': claims.act?.aud ?? null, environment: claims.environment ?? null, expires_in: x.expires_in ?? null };
+      const wrong = Object.keys(expected).filter((k) => expected[k] !== null && JSON.stringify(expected[k]) !== JSON.stringify(actual[k]));
+      const missing = ['environment'].filter((k) => !actual[k]);
+      for (const k of ['act.sub', 'act.iss', 'act.aud']) if (!actual[k]) wrong.push(k);
       if (typeof x.expires_in !== 'number' || x.expires_in > EXCHANGE_MAX_TTL_S) wrong.push('expires_in');
       if (wrong.length) return fail(expected, actual, `Unexpected: ${wrong.join(', ')}.`);
       if (missing.length) return warn(expected, actual, `Missing claims: ${missing.join(', ')}.`);
@@ -314,10 +321,11 @@ const SERVICE_HINTS = {
 };
 
 // A check for one service probe of c.sc.services. `gateway` names the probe in gateway_v2.gateway_versions.
-function serviceCheck({ id, probe, description, expected, notDeployed }) {
+function serviceCheck({ id, probe, description, expected, notDeployed, matrix }) {
   return {
     id,
     group: 'services',
+    matrix,
     gateway: [probe],
     description,
     run: (c) => {
@@ -346,6 +354,7 @@ const SERVICE_CHECKS = [
     probe: 'auth_admin_list_users',
     description: 'auth.admin.listUsers() (GET /auth/v1/admin/users) accepts the exchanged project token',
     expected: 'HTTP 200 with a users list',
+    matrix: ['TX-04', 'TX-07a'],
   }),
   serviceCheck({
     id: 'service_edge_function',
@@ -353,6 +362,7 @@ const SERVICE_CHECKS = [
     description: 'An Edge Function with verify_jwt on (EDGE_FUNCTION_NAME, default whoami-vercel) accepts the exchanged project token',
     expected: 'HTTP 200',
     notDeployed: EDGE_NOT_DEPLOYED,
+    matrix: ['TX-05'],
   }),
   {
     id: 'service_edge_function_no_token',
@@ -384,6 +394,7 @@ const SERVICE_CHECKS = [
   {
     id: 'gateway_accepts_extra_claims',
     group: 'services',
+    matrix: ['TX-07a'],
     gateway: ['database_identity'],
     description: 'The gateway accepts the resource token with its extra act and environment claims',
     run: (c) => {
@@ -948,6 +959,7 @@ const CHECKS = [
   {
     id: 'jit_postgres_login',
     group: 'jit',
+    matrix: ['DB-01'],
     description: `Postgres login through the pooler (POSTGRES_POOLER_HOST:6543, user ${JIT_ROLE}.<SUPABASE_PROJECT_REF>) with the JIT token as the password and the --jit=true option runs as ${JIT_ROLE}`,
     run: (c) => {
       const s = needJitToken(c);
@@ -1086,7 +1098,7 @@ async function runChecks(data, ctx, { env = process.env, now = Date.now, fetchIm
   const selected = CHECKS.filter((check) => (!include || matches(include, check)) && !(exclude && matches(exclude, check)));
   for (const check of selected) {
     const outcome = check.gateway ? await runOnGateways(check, c, { fetchImpl }) : await runOne(check, c, { fetchImpl });
-    results.push({ id: check.id, group: check.group, description: check.description, ...outcome });
+    results.push({ id: check.id, group: check.group, description: check.description, matrix: check.matrix ?? [], ...outcome });
   }
   const count = (st) => results.filter((r) => r.status === st).length;
   const summary = {
@@ -1096,7 +1108,7 @@ async function runChecks(data, ctx, { env = process.env, now = Date.now, fetchIm
     skipped: count('skip'),
   };
   summary.status = summary.failed ? 'fail' : summary.warned ? 'warn' : 'pass';
-  return { spec: SPEC, summary: { status: summary.status, ...summary }, results };
+  return { spec: SPEC, summary: { status: summary.status, ...summary }, matrix: rollupMatrix(results), results };
 }
 
 module.exports = { runChecks };

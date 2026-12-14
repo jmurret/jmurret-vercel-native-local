@@ -7,7 +7,7 @@
 # Steps:
 #   Step 1  Finds the Supabase resource connected to the linked Vercel project. Sets MARKETPLACE_RESOURCE_ID,
 #           VERCEL_INTEGRATION_ID, VERCEL_INTEGRATION_INSTALLATION_ID and SUPABASE_RESOURCE_ID, and pulls a new .env.local.
-#   Step 2  Applies supabase/migrations, unless public.whoami_vercel() and public.countries exist.
+#   Step 2  Applies supabase/migrations, unless public.whoami_vercel(), public.countries and public.realtime_probe exist.
 #   Step 3  Deploys supabase/functions with scripts/deploy-functions.sh (SKIP_FUNCTIONS=1 skips this).
 #   Step 4  Offers to enable the IPv4 add-on when db.<project host> has no A record. Skipped for local addresses.
 #   Step 5  Enables JIT with scripts/enable-jit.sh.
@@ -152,14 +152,14 @@ fi
 
 echo >&2
 echo "==> Step 2: Supabase schema" >&2
-check_body='{"query":"select to_regclass('"'"'public.countries'"'"') is not null and to_regprocedure('"'"'public.whoami_vercel()'"'"') is not null as ok"}'
+check_body='{"query":"select to_regclass('"'"'public.countries'"'"') is not null and to_regprocedure('"'"'public.whoami_vercel()'"'"') is not null and to_regclass('"'"'public.realtime_probe'"'"') is not null as ok"}'
 check_out="$(curl -sS --max-time 30 -X POST \
   -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" \
   -H 'Content-Type: application/json' \
   -d "$check_body" \
   "$mgmt/v1/projects/$ref/database/query" 2>/dev/null || true)"
 if [[ "$check_out" =~ \"ok\"[[:space:]]*:[[:space:]]*true ]]; then
-  echo "public.whoami_vercel() and public.countries already exist. Skipped." >&2
+  echo "public.whoami_vercel(), public.countries and public.realtime_probe already exist. Skipped." >&2
   schema_present=1
 fi
 

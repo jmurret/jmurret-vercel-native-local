@@ -11,8 +11,8 @@
 # to skip it. It then selects the Supabase environment (production or staging) from the
 # integration slug. If the slug is unknown, it probes the Management API with the token.
 # Set SUPABASE_URL in the shell to skip the lookup and the selection.
-# Step 3 applies supabase/migrations through the Management API, unless public.whoami_vercel()
-# and public.countries already exist. It checks with the token, or with the Data API when
+# Step 3 applies supabase/migrations through the Management API, unless public.whoami_vercel(),
+# public.countries and public.realtime_probe already exist. It checks with the token, or with the Data API when
 # .env.local has a publishable key. It needs the token to apply the migrations.
 # Step 3b deploys supabase/functions through the Management API with scripts/deploy-functions.sh
 # (the Edge Function checks need whoami-vercel). It needs the token. Set SKIP_FUNCTIONS=1 to skip it.
@@ -258,7 +258,7 @@ schema=unknown
 if [ -n "$SUPABASE_ACCESS_TOKEN" ]; then
   schema=missing
   check_body="$(cat <<'EOF'
-{"query":"select to_regclass('public.countries') is not null and to_regprocedure('public.whoami_vercel()') is not null as ok"}
+{"query":"select to_regclass('public.countries') is not null and to_regprocedure('public.whoami_vercel()') is not null and to_regclass('public.realtime_probe') is not null as ok"}
 EOF
 )"
   check_out="$(curl -sS --max-time 30 -X POST \
@@ -270,12 +270,13 @@ EOF
 elif [ -n "$key" ]; then
   schema=missing
   if [ "$(status "$url/rest/v1/countries?select=id&limit=1")" = 200 ] &&
+    [ "$(status "$url/rest/v1/realtime_probe?select=id&limit=1")" = 200 ] &&
     [ "$(status -X POST -H 'Content-Type: application/json' -d '{}' "$url/rest/v1/rpc/whoami_vercel")" = 200 ]; then
     schema=present
   fi
 fi
 if [ "$schema" = present ]; then
-  echo "public.whoami_vercel() and public.countries already exist. Skipped." >&2
+  echo "public.whoami_vercel(), public.countries and public.realtime_probe already exist. Skipped." >&2
 elif [ "$schema" = unknown ]; then
   echo "Cannot check the schema without an access token or a publishable key in .env.local. Skipped. Set SUPABASE_ACCESS_TOKEN and run this script again to check it." >&2
 else

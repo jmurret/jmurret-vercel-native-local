@@ -60,6 +60,8 @@ module.exports = `<!DOCTYPE html>
     <h1>Supabase × Vercel secretless diagnostics</h1>
     <div class="summary" id="summary"></div>
     <span class="meta" id="meta"></span>
+    <button type="button" id="soak">Run 30-min soak</button>
+    <span class="meta" id="soak-progress"></span>
   </header>
   <main id="checks"><p class="meta">Loading…</p></main>
   <details>
@@ -81,6 +83,7 @@ module.exports = `<!DOCTYPE html>
     let results = [];
     let diagnosticsResults = null;
     let crossTenantResults = [CROSS_TENANT_PLACEHOLDER];
+    let soakResults = null;
     let s3Results = [S3_PLACEHOLDER];
     const raw = { diagnostics: null, cross_tenant: null, cross_tenant_s3: null };
     let filter = STATUSES.includes(location.hash.slice(1)) ? location.hash.slice(1) : null;
@@ -272,7 +275,8 @@ module.exports = `<!DOCTYPE html>
     }
 
     function update() {
-      results = [...(diagnosticsResults || []), ...crossTenantGroup()];
+      const diagnostics = (diagnosticsResults || []).filter((r) => !(soakResults && r.group === 'soak'));
+      results = [...diagnostics, ...crossTenantGroup(), ...(soakResults || [])];
       renderSummary();
       render();
     }
@@ -332,6 +336,50 @@ module.exports = `<!DOCTYPE html>
         '?regions=' + encodeURIComponent(refs.filter((ref) => regions[ref]).map((ref) => ref + ':' + regions[ref]).join(','));
       if (late !== early) loadS3(late);
     }
+
+    // /api/soak streams one JSON object per line: progress lines, then the result (or an error).
+    async function runSoak() {
+      const button = document.getElementById('soak');
+      const progress = document.getElementById('soak-progress');
+      button.disabled = true;
+      let logins = 0;
+      progress.textContent = 'Soak running…';
+      const handle = (line) => {
+        if (line.type === 'progress' && line.login) {
+          logins += 1;
+          progress.textContent = 'Soak: ' + logins + ' logins, last at ' + line.login.at_s + ' s' + (line.login.ok ? '' : ' (failed)');
+        } else if (line.type === 'result') {
+          raw.soak = line.data;
+          soakResults = line.checks.results;
+          progress.textContent = 'Soak finished.';
+          update();
+        } else if (line.type === 'error') {
+          throw new Error(line.error);
+        }
+      };
+      try {
+        const res = await fetch('/api/soak', { cache: 'no-store' });
+        if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\\n');
+          buffer = lines.pop();
+          for (const line of lines) if (line.trim()) handle(JSON.parse(line));
+        }
+        if (buffer.trim()) handle(JSON.parse(buffer));
+      } catch (err) {
+        progress.textContent = 'Soak failed: ' + err.message;
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    document.getElementById('soak').addEventListener('click', runSoak);
 
     function load() {
       loadDiagnostics();

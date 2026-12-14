@@ -140,6 +140,7 @@ function buildContext(data, ctx, env, nowMs) {
     jit: data.jit ?? null,
     dbReadOnly: data.db_read_only ?? null,
     apiMatrix: data.api_matrix ?? null,
+    soak: data.soak ?? null,
     crossTenant: data.cross_tenant ?? null,
     crossTenantS3: data.cross_tenant_s3 ?? null,
     gatewayV2: data.gateway_v2 ?? null,
@@ -625,6 +626,51 @@ const API_CHECKS = [
       if (r.received) return pass(expected, actual);
       if (r.error && /within \d+ ms/.test(r.error)) return warn(expected, actual, `Inconclusive: ${r.error}.`);
       return fail(expected, actual, r.error ?? 'No change event arrived.');
+    },
+  },
+];
+
+const SOAK_NOT_RUN = 'Not run: start the 30-minute soak (/api/soak).';
+const SOAK_TOLERANCE_S = 2;
+const SOAK_ABOUT_S = 30;
+
+// The soak checks come from /api/soak (30 minutes), not from the diagnostics run.
+const SOAK_CHECKS = [
+  {
+    id: 'soak_pool_token_refresh',
+    group: 'soak',
+    matrix: ['DB-05'],
+    description: 'A connection pool with password: () => getIntegrationToken(...), left running for 30 minutes, still logs in after the first token expired',
+    run: (c) => {
+      const soak = c.soak;
+      if (!soak) return skip(SOAK_NOT_RUN);
+      if (soak.skipped) return skip(soak.skipped);
+      const expected = 'every login succeeds, including logins after the first token expired';
+      const failed = soak.logins.filter((l) => !l.ok);
+      const after = soak.logins.filter((l) => l.after_first_expiry);
+      const actual = { logins: soak.logins.length, after_first_expiry: after.length, failed: failed.length, duration_s: soak.duration_s };
+      if (failed.length) return fail(expected, { ...actual, first_failure: failed[0] }, `${failed.length} of ${soak.logins.length} logins failed; the first at ${failed[0].at_s}s: ${failed[0].error}`);
+      if (!after.length) return warn(expected, actual, `The run (${soak.duration_s}s) ended before the first token expired, so no login after the expiry was tested. Run the full 30 minutes.`);
+      return pass(expected, actual);
+    },
+  },
+  {
+    id: 'soak_exchange_near_expiry',
+    group: 'soak',
+    matrix: ['TX-03'],
+    description: 'Exchanging a subject token with 5 minutes left returns expires_in of about 300: the issued token never outlives its source',
+    run: (c) => {
+      const soak = c.soak;
+      if (!soak) return skip(SOAK_NOT_RUN);
+      if (soak.skipped) return skip(soak.skipped);
+      const x = soak.exchange;
+      const expected = 'expires_in about equal to the 300 s left on the subject token, never more';
+      if (!x) return warn(expected, null, 'The run never had a subject token with about 5 minutes left. Run the full 30 minutes.');
+      const actual = { subject_remaining_s: x.subject_remaining_s, expires_in: x.expires_in };
+      if (x.status !== 200 || typeof x.expires_in !== 'number') return fail(expected, { ...actual, status: x.status }, x.error ?? 'The exchange did not return a token.');
+      if (x.expires_in > x.subject_remaining_s + SOAK_TOLERANCE_S) return fail(expected, actual, `The issued token outlives its source by ${x.expires_in - x.subject_remaining_s}s.`);
+      if (x.expires_in < x.subject_remaining_s - SOAK_ABOUT_S) return fail(expected, actual, `expires_in is ${x.subject_remaining_s - x.expires_in}s shorter than the time left on the subject token.`);
+      return pass(expected, actual);
     },
   },
 ];
@@ -1320,6 +1366,7 @@ const CHECKS = [
   ...EXCHANGE_CHECKS,
   ...SERVICE_CHECKS,
   ...API_CHECKS,
+  ...SOAK_CHECKS,
   ...CROSS_TENANT_SERVICES.map(crossTenantServiceCheck),
   ...JIT_PROBES.map(crossTenantJitCheck),
   {

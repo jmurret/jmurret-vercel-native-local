@@ -168,6 +168,17 @@ async function mintResourceToken(resourceId, oidcToken, role) {
   return { ...entry, cached: false };
 }
 
+// getIntegrationToken(req)(role) mints (or returns the cached) resource token for the request's deployment, for the
+// default role when `role` is undefined. A pool uses it as `password: () => getIntegrationToken(req)('postgres')`.
+function getIntegrationToken(req) {
+  return async (role) => {
+    const oidc = await getOidcToken(req);
+    if (!oidc) throw new MintError('no Vercel OIDC token');
+    if (!process.env.MARKETPLACE_RESOURCE_ID) throw new MintError('MARKETPLACE_RESOURCE_ID is not set');
+    return (await mintResourceToken(process.env.MARKETPLACE_RESOURCE_ID, oidc.token, role)).token;
+  };
+}
+
 // Mints a resource token and describes it for the response. Never throws: on a failed mint it
 // returns the error and its description instead of a token.
 async function mintAndDescribe(resourceId, oidcToken, role) {
@@ -468,6 +479,7 @@ module.exports = {
   jwtHeader,
   safeClaims,
   resolveServerCredential,
+  getIntegrationToken,
   resolveRoleCredential,
   resolveJitCredential,
   requestJitAccess,

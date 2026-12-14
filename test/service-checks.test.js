@@ -31,7 +31,7 @@ test('service checks pass on api-gateway v1 and v2', async () => {
   }
 });
 
-test('a rejected token fails the service check on the gateway that rejected it', async () => {
+test('a token rejected only by api-gateway v2 is a known-issue warning', async () => {
   const rejected = { status: 401, error: 'invalid JWT' };
   for (const [id, probe] of [
     ['service_auth_admin_list_users', 'auth_admin_list_users'],
@@ -39,7 +39,8 @@ test('a rejected token fails the service check on the gateway that rejected it',
     ['service_edge_function', 'edge_function'],
   ]) {
     const r = await check(id, { data: data({ v2: probes({ [probe]: rejected }) }), ctx });
-    assert.deepEqual([id, r.status, r.variants.v1.status, r.variants.v2.status], [id, 'fail', 'pass', 'fail']);
+    assert.deepEqual([id, r.status, r.variants.v1.status, r.variants.v2.status], [id, 'warn', 'pass', 'warn']);
+    assert.match(r.variants.v2.detail, /^Known issue: /);
   }
 });
 

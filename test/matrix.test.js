@@ -4,7 +4,7 @@ const { CATALOG, IDS, rowStatus, rollupMatrix } = require('../matrix');
 const { runChecks } = require('../checks');
 
 // Rows whose checks are not written yet. Remove an id here when its check lands.
-const NOT_YET_MAPPED = ['DB-02', 'DB-03', 'DB-04', 'DB-05', 'API-01', 'API-02', 'API-03', 'API-04', 'TX-06', 'TX-07b'];
+const NOT_YET_MAPPED = ['DB-02', 'DB-03', 'DB-04', 'DB-05', 'API-01', 'API-02', 'API-03', 'API-04'];
 
 test('the catalog lists the 18 rows in the order given', () => {
   assert.deepEqual(IDS, [

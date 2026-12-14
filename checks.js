@@ -393,6 +393,20 @@ function serviceCheck({ id, probe, description, expected, notDeployed, matrix })
   };
 }
 
+const FUNCTIONS_NOT_DEPLOYED = 'The test function is not deployed. Run `pnpm run deploy-functions`.';
+
+// The result of one service probe on the results being checked (v1, or v2 in the v2 context), or the skip result.
+function serviceProbe(c, name) {
+  const s = needResource(c);
+  if (s) return { skip: s };
+  const services = c.sc.services;
+  if (!services || services.skipped) return { skip: skip(services?.skipped ?? 'Service probes were not run.') };
+  const r = services[name];
+  if (!r) return { skip: skip('Probe was not run.') };
+  if (r.skipped) return { skip: skip(r.skipped) };
+  return { r };
+}
+
 const EDGE_NOT_DEPLOYED =
   'The Edge Function is not deployed. Deploy supabase/functions/whoami-vercel (`supabase functions deploy whoami-vercel`), or set EDGE_FUNCTION_NAME to a deployed function with verify_jwt on.';
 
@@ -439,6 +453,59 @@ const SERVICE_CHECKS = [
     description: 'storage.listBuckets() (GET /storage/v1/bucket) accepts the resource token',
     expected: 'HTTP 200 with a bucket list',
   }),
+  {
+    id: 'service_edge_function_self_verify',
+    group: 'services',
+    matrix: ['TX-06'],
+    description: 'An Edge Function with verify_jwt off (verify-vercel) verifies the Vercel resource token itself, with no exchange',
+    run: (c) => {
+      const p = serviceProbe(c, 'edge_function_self_verify');
+      if (p.skip) return p.skip;
+      const r = p.r;
+      const expected = 'HTTP 200, token verified by the function';
+      const actual = { status: r.status ?? null, ...(r.error && { error: r.error }) };
+      if (r.status === 404) return warn(expected, actual, FUNCTIONS_NOT_DEPLOYED);
+      if (r.status === null) return fail(expected, actual, r.error);
+      if (r.error) {
+        return fail(expected, actual, r.status === 401
+          ? `The Functions ingress or the function rejected the Vercel resource token: ${r.error}`
+          : r.error);
+      }
+      return pass(expected, { status: r.status, ms: r.ms, gateway_version: r.gateway_version, request_id: r.request_id ?? null });
+    },
+  },
+  {
+    id: 'service_edge_function_header_echo',
+    group: 'services',
+    matrix: ['TX-07b'],
+    description: 'Echo functions with verify_jwt off (echo-headers) and on (echo-headers-jwt) receive the exchanged JWT in Authorization unchanged',
+    run: (c) => {
+      const off = serviceProbe(c, 'header_echo');
+      if (off.skip) return off.skip;
+      const on = serviceProbe(c, 'header_echo_jwt');
+      if (on.skip) return on.skip;
+      const describe = (r) => ({
+        function: r.function,
+        status: r.status ?? null,
+        ...(r.status === 200 ? { authorization_matches: r.authorization_matches, sb_api_key_present: r.sb_api_key_present } : { function_ran: Boolean(r.echo_header) }),
+        request_id: r.request_id ?? null,
+      });
+      const expected = 'verify_jwt off and on: HTTP 200 and Authorization is the exchanged JWT';
+      const actual = { verify_jwt_off: describe(off.r), verify_jwt_on: describe(on.r) };
+      const problems = [];
+      for (const [label, r] of [['verify_jwt off', off.r], ['verify_jwt on', on.r]]) {
+        if (r.status === 404) return warn(expected, actual, FUNCTIONS_NOT_DEPLOYED);
+        if (r.status === 200) {
+          if (!r.authorization_matches) problems.push(`${label}: Authorization differs from the exchanged JWT`);
+        } else if (r.status === 401 && !r.echo_header) {
+          problems.push(`${label}: 401 and the function did not run, so the Functions ingress refused the exchanged JWT`);
+        } else {
+          problems.push(`${label}: HTTP ${r.status ?? 'no answer'}${r.error ? ` (${r.error})` : ''}`);
+        }
+      }
+      return problems.length ? fail(expected, actual, problems.join('; ')) : pass(expected, actual);
+    },
+  },
   {
     id: 'gateway_accepts_extra_claims',
     group: 'services',

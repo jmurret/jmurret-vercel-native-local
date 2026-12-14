@@ -242,3 +242,48 @@ test('token_exchange_ttl_bound fails when the exchanged token outlives the resou
   assert.match(over.detail, /500s/);
   assert.equal((await check('token_exchange_ttl_bound', { data: xdata(GOOD), ctx })).status, 'warn');
 });
+
+const echoOk = (name, over = {}) => ({ ...OK, function: name, authorization_matches: true, apikey_present: true, sb_api_key_present: false, ...over });
+const withProbes = (extra) => data({ v1: probes(extra) });
+
+test('TX-06: the self-verifying function passes on 200, warns when missing, fails when the token is refused', async () => {
+  const run = (p) => check('service_edge_function_self_verify', { data: withProbes({ edge_function_self_verify: p }), ctx });
+  assert.equal((await run({ ...OK, function: 'verify-vercel' })).status, 'pass');
+  assert.equal((await run({ status: 404, error: 'not found' })).status, 'warn');
+  const refused = await run({ status: 401, error: 'Invalid JWT' });
+  assert.equal(refused.status, 'fail');
+  assert.match(refused.detail, /rejected the Vercel resource token/);
+  assert.equal((await run({ ...OK, error: 'the function did not verify the token' })).status, 'fail');
+  assert.equal((await check('service_edge_function_self_verify', { data: data(), ctx })).status, 'skip');
+});
+
+test('TX-07b: the echo shows the exchanged JWT unchanged with verify_jwt off and on', async () => {
+  const run = (off, on) => check('service_edge_function_header_echo', {
+    data: withProbes({ header_echo: off, header_echo_jwt: on }), ctx,
+  });
+  assert.equal((await run(echoOk('echo-headers'), echoOk('echo-headers-jwt'))).status, 'pass');
+  const changed = await run(echoOk('echo-headers', { authorization_matches: false }), echoOk('echo-headers-jwt'));
+  assert.equal(changed.status, 'fail');
+  assert.match(changed.detail, /verify_jwt off: Authorization differs/);
+  const ingress = await run(echoOk('echo-headers'), { status: 401, echo_header: false, error: 'Invalid JWT', function: 'echo-headers-jwt' });
+  assert.equal(ingress.status, 'fail');
+  assert.match(ingress.detail, /Functions ingress refused/);
+  assert.equal((await run({ status: 404 }, { status: 404 })).status, 'warn');
+  const skipped = { skipped: 'Functions go through api-gateway v1 only' };
+  assert.equal((await run(skipped, skipped)).status, 'skip');
+});
+
+test('the echo probes run on v1 only, and skip on v2', async () => {
+  const seen = [];
+  const fetchImpl = async (url) => {
+    seen.push(new URL(url).pathname);
+    return { status: 200, headers: { get: () => null }, text: async () => '{}' };
+  };
+  const args = { baseUrl: 'https://x.supabase.co', apikey: 'k', resourceToken: 'r', exchangedToken: 'e', fetchImpl };
+  const v1 = await runServiceProbes({ ...args, variant: 'v1' });
+  const v2 = await runServiceProbes({ ...args, variant: 'v2' });
+  assert.ok(seen.includes('/functions/v1/echo-headers'));
+  assert.equal(v1.header_echo.function, 'echo-headers');
+  assert.match(v2.header_echo.skipped, /v1 only/);
+  assert.match(v2.edge_function_self_verify.skipped, /v1 only/);
+});

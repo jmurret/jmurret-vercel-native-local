@@ -3,7 +3,7 @@ const { getVercelOidcToken } = require('@vercel/functions/oidc');
 const { Client } = require('pg');
 const { runChecks } = require('./checks');
 const { poolerLoginParams, POOLER_SESSION_PORT } = require('./pooler');
-const { runCrossTenant, runCrossTenantS3, isLegacyAnonKey } = require('./cross-tenant');
+const { runCrossTenant, runCrossTenantS3, isLegacyAnonKey, poolerRegion } = require('./cross-tenant');
 const { parsePoolerHints, parseRegionHints } = require('./pooler-discovery');
 const { GATEWAY_HEADER, variantHeaders, normalizeGatewayVersion } = require('./gateway-variants');
 
@@ -474,6 +474,8 @@ module.exports = {
   READ_ONLY_ROLE,
   POOLER_SESSION_PORT,
   readWrite,
+  ownS3Key,
+  poolerRegion,
   exchangeResourceToken,
   loginWithToken,
   loginPooler,

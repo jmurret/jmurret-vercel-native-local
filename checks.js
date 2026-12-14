@@ -139,6 +139,7 @@ function buildContext(data, ctx, env, nowMs) {
     controls: sc.controls ?? null,
     jit: data.jit ?? null,
     dbReadOnly: data.db_read_only ?? null,
+    apiMatrix: data.api_matrix ?? null,
     crossTenant: data.cross_tenant ?? null,
     crossTenantS3: data.cross_tenant_s3 ?? null,
     gatewayV2: data.gateway_v2 ?? null,
@@ -524,6 +525,98 @@ const SERVICE_CHECKS = [
       if (missing.length) return warn('token with act and environment claims', claims, `The token has no ${missing.join(' or ')} claim, so acceptance of it is not tested.`);
       if (c.db.error) return fail('accepted', c.db.error_code ?? c.db.error, 'The gateway or Supabase rejected a token that carries act and environment claims.');
       return pass('accepted', { act_sub: claims.act.sub ?? null, environment: claims.environment });
+    },
+  },
+];
+
+// The result of one API probe (data.api_matrix), or the skip result.
+function apiProbe(c, name) {
+  const s = needResource(c);
+  if (s) return { skip: s };
+  const api = c.apiMatrix;
+  if (!api) return { skip: skip('API probes were not run.') };
+  if (api.skipped) return { skip: skip(api.skipped) };
+  const r = api[name];
+  if (!r) return { skip: skip('Probe was not run.') };
+  return { r };
+}
+
+const MIGRATION_HINT = 'Apply the migrations in supabase/migrations (`pnpm run bootstrap`).';
+const okStatus = (r) => r?.status >= 200 && r?.status < 300;
+const describeFailure = (label, r) => `${label}: HTTP ${r?.status ?? 'no answer'}${r?.error ? ` (${r.error})` : ''}`;
+
+const API_CHECKS = [
+  {
+    id: 'api_rest_graphql_rows',
+    group: 'api_matrix',
+    matrix: ['API-01'],
+    description: 'Data API select over REST and GraphQL with the token as bearer and the publishable key as apikey returns 200 and the same rows as service_role',
+    run: (c) => {
+      const p = apiProbe(c, 'rest_graphql');
+      if (p.skip) return p.skip;
+      const r = p.r;
+      const expected = '200 on REST and GraphQL, same rows as the service_role reference';
+      const actual = { rest: r.rest, graphql: r.graphql, reference: r.reference, matches_reference: r.matches_reference };
+      const problems = [];
+      for (const [label, x] of [['REST', r.rest], ['GraphQL', r.graphql]]) if (!okStatus(x) || x.error) problems.push(describeFailure(label, x));
+      if (r.reference.status !== undefined && !okStatus(r.reference)) problems.push(describeFailure('service_role reference', r.reference));
+      if (r.matches_reference.rest === false) problems.push('REST rows differ from the service_role rows');
+      if (r.matches_reference.graphql === false) problems.push('GraphQL rows differ from the service_role rows');
+      if (problems.length) return fail(expected, actual, problems.join('; '));
+      if (r.reference.skipped) return warn(expected, actual, `No service_role reference: ${r.reference.skipped}. A secretless project has no static service_role key; the reference is the exchanged token.`);
+      if (!r.rest.row_count) return warn(expected, actual, `public.countries has no rows, so equal rows prove little. ${MIGRATION_HINT}`);
+      return pass(expected, actual);
+    },
+  },
+  {
+    id: 'api_storage_round_trip',
+    group: 'api_matrix',
+    matrix: ['API-02'],
+    description: `Storage list, upload and download over REST with the token (private bucket vercel-oidc-probe) all succeed`,
+    run: (c) => {
+      const p = apiProbe(c, 'storage_round_trip');
+      if (p.skip) return p.skip;
+      const r = p.r;
+      const expected = 'list, upload, download (same bytes) and delete succeed';
+      const problems = [];
+      for (const step of ['list', 'upload', 'download', 'delete']) if (!r[step] || r[step].error || !okStatus(r[step])) problems.push(describeFailure(step, r[step]));
+      if (r.download?.matches === false) problems.push('the downloaded bytes differ from the uploaded bytes');
+      if (problems.length) {
+        const missing = r.list?.status === 404 || r.upload?.status === 404;
+        return fail(expected, r, `${problems.join('; ')}${missing ? `. ${MIGRATION_HINT}` : ''}`);
+      }
+      return pass(expected, r);
+    },
+  },
+  {
+    id: 'api_storage_s3',
+    group: 'api_matrix',
+    matrix: ['API-03'],
+    description: 'Storage over the S3 protocol (ListBuckets, SigV4, session token) accepts the token',
+    run: (c) => {
+      const p = apiProbe(c, 's3');
+      if (p.skip) return p.skip;
+      const r = p.r;
+      const expected = 'HTTP 200 from ListBuckets';
+      if (r.skipped) return warn(expected, null, r.skipped);
+      const actual = { status: r.status ?? null, region: r.region, ...(r.error && { error: r.error }), ...(r.bucket_count !== undefined && { bucket_count: r.bucket_count }) };
+      return okStatus(r) ? pass(expected, actual) : fail(expected, actual, r.error ?? `HTTP ${r.status}`);
+    },
+  },
+  {
+    id: 'api_realtime_postgres_changes',
+    group: 'api_matrix',
+    matrix: ['API-04'],
+    description: 'A Realtime subscription with the token and the apikey joins the channel and receives a change (insert into public.realtime_probe)',
+    run: (c) => {
+      const p = apiProbe(c, 'realtime');
+      if (p.skip) return p.skip;
+      const r = p.r;
+      const expected = 'channel joins and receives the change';
+      const actual = { subscribed: r.subscribed, received: r.received, ms: r.ms, ...(r.error && { error: r.error }) };
+      if (r.received) return pass(expected, actual);
+      if (r.error && /within \d+ ms/.test(r.error)) return warn(expected, actual, `Inconclusive: ${r.error}.`);
+      return fail(expected, actual, r.error ?? 'No change event arrived.');
     },
   },
 ];
@@ -1218,6 +1311,7 @@ const CHECKS = [
   },
   ...EXCHANGE_CHECKS,
   ...SERVICE_CHECKS,
+  ...API_CHECKS,
   ...CROSS_TENANT_SERVICES.map(crossTenantServiceCheck),
   ...JIT_PROBES.map(crossTenantJitCheck),
   {

@@ -2,6 +2,7 @@ const dns = require('node:dns');
 const { runChecks } = require('../checks');
 const { runServiceProbes } = require('../service-probes');
 const { runPrismaProbe } = require('../prisma-probe');
+const { runApiProbes } = require('../api-probes');
 const {
   JIT_ROLE,
   SUPABASE_URL,
@@ -22,6 +23,8 @@ const {
   READ_ONLY_ROLE,
   POOLER_SESSION_PORT,
   readWrite,
+  ownS3Key,
+  poolerRegion,
   exchangeResourceToken,
   loginWithToken,
   loginPooler,
@@ -186,7 +189,7 @@ async function runDiagnostics(req) {
   const isOidcPath = server.info.auth_path === 'vercel_oidc_marketplace';
   // Auth admin and Edge Functions with verify_jwt on need the exchanged token, so exchange before the probes.
   const exchange = await exchangeResourceToken(resourceToken);
-  const [v1, v2, jitApi, jitApiDefaultRole, jitLogin, jitLoginSession, jitLoginNoJit, readOnlyLogin, prismaProbe, directLogin, endUser] = await Promise.all([
+  const [v1, v2, jitApi, jitApiDefaultRole, jitLogin, jitLoginSession, jitLoginNoJit, readOnlyLogin, prismaProbe, apiProbes, directLogin, endUser] = await Promise.all([
     gatewayProbes(server, makeClient, skipped, 'v1', exchange.token),
     gatewayProbes(server, gatewayClientFactory('v2'), skipped, 'v2', exchange.token),
     jitToken ? requestJitAccess(jitToken) : noJitToken,
@@ -197,6 +200,15 @@ async function runDiagnostics(req) {
     jitToken ? loginPooler(jitToken) : noJitToken,
     readOnly.token ? loginPooler(readOnly.token, '--jit=true', undefined, undefined, undefined, { role: READ_ONLY_ROLE, queries: readWrite }) : noJitTokenResult(readOnly),
     jitToken ? runPrismaProbe({ token: jitToken }) : noJitToken,
+    runApiProbes({
+      baseUrl: SUPABASE_URL,
+      ref: SUPABASE_URL_INFO.project_ref,
+      apikey: server.ctx?.apikey,
+      resourceToken,
+      exchangedToken: exchange.token,
+      s3Key: ownS3Key(),
+      region: poolerRegion(process.env.POSTGRES_POOLER_HOST),
+    }),
     jitToken && directHost ? loginDirect(jitToken, directHost) : noJitToken,
     describeEndUser(req),
   ]);
@@ -232,6 +244,7 @@ async function runDiagnostics(req) {
       prisma_transaction_mode: prismaProbe,
       direct_login: directLogin,
     },
+    api_matrix: apiProbes,
     db_read_only: { resource_token: readOnly.info, login: readOnlyLogin },
     token_exchange: exchange.info,
     end_user: endUser,

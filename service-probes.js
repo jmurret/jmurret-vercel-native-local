@@ -14,7 +14,8 @@ const FUNCTION_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 // Calls one Supabase service through the project api-gateway (`variant` v1 or v2) with the resource token.
 // A null token sends the apikey only. Never returns the token or a 2xx body; it keeps only the parsed shape.
-async function callService({ baseUrl, apikey, token, variant, method = 'GET', path, body, fetchImpl = fetch }) {
+// `body` is sent as JSON. `rawBody` is sent as is, with `contentType`. `headers` are added to the request.
+async function callService({ baseUrl, apikey, token, variant, method = 'GET', path, body, rawBody, contentType, headers, fetchImpl = fetch }) {
   const started = Date.now();
   try {
     const res = await fetchImpl(`${baseUrl}${path}`, {
@@ -22,10 +23,11 @@ async function callService({ baseUrl, apikey, token, variant, method = 'GET', pa
       headers: {
         apikey,
         ...(token && { Authorization: `Bearer ${token}` }),
-        ...(body !== undefined && { 'content-type': 'application/json' }),
+        ...(rawBody !== undefined ? { 'content-type': contentType } : body !== undefined && { 'content-type': 'application/json' }),
+        ...headers,
         ...variantHeaders(variant),
       },
-      ...(body !== undefined && { body: JSON.stringify(body) }),
+      ...(rawBody !== undefined ? { body: rawBody } : body !== undefined && { body: JSON.stringify(body) }),
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     });
     const text = await res.text();
@@ -41,7 +43,7 @@ async function callService({ baseUrl, apikey, token, variant, method = 'GET', pa
       echo_header: res.headers.get(ECHO_HEADER) === '1',
       ms: Date.now() - started,
     };
-    if (res.status >= 200 && res.status < 300) return { ...out, parsed };
+    if (res.status >= 200 && res.status < 300) return { ...out, parsed, text };
     const message = parsed?.msg ?? parsed?.message ?? parsed?.error_description ?? parsed?.error ?? text;
     return { ...out, error_code: parsed?.code ?? parsed?.error_code ?? null, error: String(message).slice(0, 300) };
   } catch (err) {
@@ -49,7 +51,7 @@ async function callService({ baseUrl, apikey, token, variant, method = 'GET', pa
   }
 }
 
-const dropBody = ({ parsed, ...rest }) => rest;
+const dropBody = ({ parsed, text, ...rest }) => rest;
 
 // auth.admin.listUsers() is GET /auth/v1/admin/users.
 async function authAdminListUsers(args) {
@@ -126,4 +128,4 @@ async function runServiceProbes({ baseUrl, apikey, resourceToken, exchangedToken
   };
 }
 
-module.exports = { DEFAULT_EDGE_FUNCTION, VERIFY_FUNCTION, ECHO_FUNCTION, ECHO_JWT_FUNCTION, sha256, runServiceProbes };
+module.exports = { callService, dropBody, DEFAULT_EDGE_FUNCTION, VERIFY_FUNCTION, ECHO_FUNCTION, ECHO_JWT_FUNCTION, sha256, runServiceProbes };

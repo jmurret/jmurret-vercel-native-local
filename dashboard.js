@@ -84,6 +84,7 @@ module.exports = `<!DOCTYPE html>
     let diagnosticsResults = null;
     let crossTenantResults = [CROSS_TENANT_PLACEHOLDER];
     let soakResults = null;
+    let networking = null;
     let s3Results = [S3_PLACEHOLDER];
     const raw = { diagnostics: null, cross_tenant: null, cross_tenant_s3: null };
     let filter = STATUSES.includes(location.hash.slice(1)) ? location.hash.slice(1) : null;
@@ -126,7 +127,7 @@ module.exports = `<!DOCTYPE html>
         const detail = worst && worst.detail
           ? worst.detail
           : !checks.length && status !== 'pending'
-            ? row.manual ? 'Manual: ask Networking for the dry-run diffs.' : row.soak ? SOAK_NOTE : 'No check has run for this row.'
+            ? row.manual ? 'Manual: ask Networking for the v1/v2 dry-run diffs for our test project refs, with the requests listed below.' : row.soak ? SOAK_NOTE : 'No check has run for this row.'
             : null;
         return { ...row, status, checks, detail };
       });
@@ -139,6 +140,9 @@ module.exports = `<!DOCTYPE html>
           el('span', { className: 'pill ' + row.status, textContent: LABELS[row.status] || row.status })),
         el('div', { className: 'expected', textContent: 'Expected: ' + row.expected }),
         row.detail ? el('div', { className: 'detail', textContent: row.detail }) : null,
+        row.manual && networking
+          ? el('details', {}, el('summary', { textContent: 'Requests to send to Networking (' + networking.requests.length + ')' }), el('pre', { textContent: networking.report }))
+          : null,
         row.checks.length
           ? el('details', {}, el('summary', { textContent: row.checks.length + (row.checks.length === 1 ? ' check' : ' checks') }), ...row.checks.map(renderCheck))
           : null);
@@ -288,6 +292,7 @@ module.exports = `<!DOCTYPE html>
         document.getElementById('meta').textContent = [checks.spec, env.vercel_env, env.vercel_region, env.supabase_url_host, data.timestamp]
           .filter(Boolean).join(' · ');
         diagnosticsResults = checks.results;
+        networking = data.networking || null;
         update();
       } catch (err) {
         document.getElementById('summary').replaceChildren();

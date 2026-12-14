@@ -3,6 +3,7 @@ const { runChecks } = require('../checks');
 const { runServiceProbes } = require('../service-probes');
 const { runPrismaProbe } = require('../prisma-probe');
 const { runApiProbes } = require('../api-probes');
+const { collectRequests, networkingReport } = require('../networking');
 const {
   JIT_ROLE,
   SUPABASE_URL,
@@ -213,8 +214,13 @@ async function runDiagnostics(req) {
     describeEndUser(req),
   ]);
 
+  const timestamp = new Date().toISOString();
+  const networking = () => {
+    const requests = collectRequests({ exchange, v1, v2, api: apiProbes });
+    return { requests, report: networkingReport({ ref: SUPABASE_URL_INFO.project_ref, timestamp, requests }) };
+  };
   const data = {
-    timestamp: new Date().toISOString(),
+    timestamp,
     environment: {
       vercel_env: process.env.VERCEL_ENV ?? null,
       vercel_region: process.env.VERCEL_REGION ?? null,
@@ -245,6 +251,7 @@ async function runDiagnostics(req) {
       direct_login: directLogin,
     },
     api_matrix: apiProbes,
+    networking: networking(),
     db_read_only: { resource_token: readOnly.info, login: readOnlyLogin },
     token_exchange: exchange.info,
     end_user: endUser,

@@ -279,7 +279,7 @@ async function exchangeResourceToken(subjectToken, ref = SUPABASE_URL_INFO.proje
     try {
       body = JSON.parse(text);
     } catch {}
-    const info = { endpoint, status: res.status, ms: Date.now() - started, project_ref: ref ?? null };
+    const info = { endpoint, status: res.status, ms: Date.now() - started, project_ref: ref ?? null, request_id: res.headers.get('x-request-id') ?? res.headers.get('sb-request-id') ?? null };
     if (res.status !== 200 || !body?.access_token) {
       const message = body?.error_description ?? body?.message ?? text;
       return { info: { ...info, error_code: typeof body?.error === 'string' ? body.error : null, error: String(message).slice(0, 500) } };

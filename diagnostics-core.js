@@ -2,7 +2,7 @@ const { createClient } = require('@supabase/supabase-js');
 const { getVercelOidcToken } = require('@vercel/functions/oidc');
 const { Client } = require('pg');
 const { runChecks } = require('./checks');
-const { poolerLoginParams } = require('./pooler');
+const { poolerLoginParams, POOLER_SESSION_PORT } = require('./pooler');
 const { runCrossTenant, runCrossTenantS3, isLegacyAnonKey } = require('./cross-tenant');
 const { parsePoolerHints, parseRegionHints } = require('./pooler-discovery');
 const { GATEWAY_HEADER, variantHeaders, normalizeGatewayVersion } = require('./gateway-variants');
@@ -22,6 +22,7 @@ const MANAGEMENT_APIS = [
 // It replaces the host suffix lookup above, for the token exchange and the JIT probe.
 const MANAGEMENT_API_OVERRIDE = (process.env.SUPABASE_MANAGEMENT_API_URL ?? '').trim().replace(/\/+$/, '') || null;
 const JIT_ROLE = 'postgres';
+const READ_ONLY_ROLE = 'supabase_read_only_user';
 const PROBE_TIMEOUT_MS = 5000;
 const SAFE_CLAIMS = [
   'iss', 'sub', 'aud', 'role', 'exp', 'iat', 'nbf', 'email', 'scope', 'aal', 'is_anonymous',
@@ -233,13 +234,15 @@ async function resolveServerCredential(req) {
 
 // The Management API and the Postgres logins need a token whose role claim equals the requested
 // JIT role, so this mints a separate token with that role. The default-role token is not used here.
-async function resolveJitCredential(server) {
+async function resolveRoleCredential(server, role) {
   const oidcToken = server.ctx?.oidcToken;
   const resourceId = server.info?.resource_token?.resource_id;
   if (!oidcToken || !resourceId) return { info: { skipped: 'no OIDC token or resource id' } };
-  const { token, fields } = await mintAndDescribe(resourceId, oidcToken, JIT_ROLE);
-  return { token, info: { role: JIT_ROLE, ...fields } };
+  const { token, fields } = await mintAndDescribe(resourceId, oidcToken, role);
+  return { token, info: { role, ...fields } };
 }
+
+const resolveJitCredential = (server) => resolveRoleCredential(server, JIT_ROLE);
 
 const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
 const JWT_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:jwt';
@@ -313,7 +316,8 @@ async function requestJitAccess(token, ref = SUPABASE_URL_INFO.project_ref) {
 }
 
 // Logs in to Postgres with the resource token as the password.
-async function loginWithToken(token, { host, port, user, database = 'postgres', options, servername, endpoint, timeoutMs = 10_000 }) {
+// `queries(client)` runs on the same connection after the login and its result is added to the login result.
+async function loginWithToken(token, { host, port, user, database = 'postgres', options, servername, endpoint, timeoutMs = 10_000, queries }) {
   endpoint ??= `${host}:${port}`;
   const client = new Client({
     host,
@@ -330,7 +334,8 @@ async function loginWithToken(token, { host, port, user, database = 'postgres', 
   try {
     await client.connect();
     const { rows } = await client.query('select current_user');
-    return { endpoint, current_user: rows[0].current_user, ms: Date.now() - started };
+    const extra = queries ? await queries(client) : {};
+    return { endpoint, current_user: rows[0].current_user, ...extra, ms: Date.now() - started };
   } catch (err) {
     return { endpoint, error: err.message, code: err.code, ms: Date.now() - started };
   } finally {
@@ -338,10 +343,34 @@ async function loginWithToken(token, { host, port, user, database = 'postgres', 
   }
 }
 
-async function loginPooler(token, options, ref, host, timeoutMs) {
+// `extra` can set `role` (default postgres), `port` (default 6543, transaction mode; 5432 is session mode) and `queries`.
+async function loginPooler(token, options, ref, host, timeoutMs, { role = JIT_ROLE, port, queries } = {}) {
   const env = host ? { ...process.env, POSTGRES_POOLER_HOST: host } : process.env;
-  const params = poolerLoginParams(env, JIT_ROLE, ref);
-  return params.skipped ? params : loginWithToken(token, { ...params, options, ...(timeoutMs && { timeoutMs }) });
+  const params = poolerLoginParams(env, role, ref, port);
+  return params.skipped ? params : loginWithToken(token, { ...params, options, ...(timeoutMs && { timeoutMs }), ...(queries && { queries }) });
+}
+
+const failure = (err) => ({ ok: false, code: err.code ?? null, error: String(err.message).slice(0, 300) });
+
+// Reads public.countries, then tries to write to it inside a transaction that is always rolled back.
+async function readWrite(client) {
+  const out = {};
+  try {
+    const { rows } = await client.query('select count(*)::int as n from public.countries');
+    out.read = { ok: true, rows: rows[0].n };
+  } catch (err) {
+    out.read = failure(err);
+  }
+  try {
+    await client.query('begin');
+    const { rowCount } = await client.query("insert into public.countries (name) values ('matrix-probe')");
+    out.write = { ok: true, rows: rowCount };
+  } catch (err) {
+    out.write = failure(err);
+  } finally {
+    await client.query('rollback').catch(() => {});
+  }
+  return out;
 }
 
 const noJitTokenResult = (jit) => ({ skipped: jit.info.error ? `JIT token mint failed: ${jit.info.error}` : 'no JIT resource token' });
@@ -439,8 +468,12 @@ module.exports = {
   jwtHeader,
   safeClaims,
   resolveServerCredential,
+  resolveRoleCredential,
   resolveJitCredential,
   requestJitAccess,
+  READ_ONLY_ROLE,
+  POOLER_SESSION_PORT,
+  readWrite,
   exchangeResourceToken,
   loginWithToken,
   loginPooler,

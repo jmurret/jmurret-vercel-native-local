@@ -29,6 +29,9 @@ const RESOURCE_ID_RE = /^(store|ir)_/;
 const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 const PROJECT_REF_RE = /^[a-z]{20}$/;
 const JIT_ROLE = 'postgres';
+const READ_ONLY_ROLE = 'supabase_read_only_user';
+// SQLSTATE of a refused write: insufficient_privilege, read_only_sql_transaction.
+const PERMISSION_ERROR_CODES = ['42501', '25006'];
 const MISSING_RELATION_CODES = ['PGRST205', '42P01'];
 const MISSING_FUNCTION_CODES = ['PGRST202', '42883'];
 
@@ -135,6 +138,7 @@ function buildContext(data, ctx, env, nowMs) {
     url: data.environment?.supabase_url ?? null,
     controls: sc.controls ?? null,
     jit: data.jit ?? null,
+    dbReadOnly: data.db_read_only ?? null,
     crossTenant: data.cross_tenant ?? null,
     crossTenantS3: data.cross_tenant_s3 ?? null,
     gatewayV2: data.gateway_v2 ?? null,
@@ -1075,11 +1079,30 @@ const CHECKS = [
     id: 'jit_postgres_login',
     group: 'jit',
     matrix: ['DB-01'],
-    description: `Postgres login through the pooler (POSTGRES_POOLER_HOST:6543, user ${JIT_ROLE}.<SUPABASE_PROJECT_REF>) with the JIT token as the password and the --jit=true option runs as ${JIT_ROLE}`,
+    description: `Postgres login through the pooler (POSTGRES_POOLER_HOST:6543, user ${JIT_ROLE}.<SUPABASE_PROJECT_REF>) with the JIT token as the password and the --jit=true option runs as ${JIT_ROLE}, and reads and writes run`,
     run: (c) => {
       const s = needJitToken(c);
       if (s) return s;
       const r = c.jit?.postgres_login;
+      const expected = `current_user = ${JIT_ROLE}, read ok, write ok`;
+      if (!r) return skip('Postgres login was not attempted.');
+      if (r.skipped) return fail(expected, null, r.skipped);
+      if (r.error) return fail(expected, { endpoint: r.endpoint, error: r.error }, JIT_HINT);
+      const actual = { endpoint: r.endpoint, current_user: r.current_user, read: r.read ?? null, write: r.write ?? null, ms: r.ms };
+      if (r.current_user !== JIT_ROLE) return fail(expected, actual);
+      const problems = ['read', 'write'].filter((k) => !r[k]?.ok).map((k) => `${k} failed: ${r[k]?.error ?? 'not run'}${r[k]?.code ? ` (${r[k].code})` : ''}`);
+      return problems.length ? fail(expected, actual, problems.join('; ')) : pass(expected, actual, 'The write ran in a transaction that was rolled back.');
+    },
+  },
+  {
+    id: 'jit_postgres_login_session',
+    group: 'jit',
+    matrix: ['DB-02'],
+    description: `Postgres login through the pooler in session mode (POSTGRES_POOLER_HOST:5432, user ${JIT_ROLE}.<SUPABASE_PROJECT_REF>) with the JIT token as the password and the --jit=true option runs as ${JIT_ROLE}`,
+    run: (c) => {
+      const s = needJitToken(c);
+      if (s) return s;
+      const r = c.jit?.postgres_login_session;
       const expected = `current_user = ${JIT_ROLE}`;
       if (!r) return skip('Postgres login was not attempted.');
       if (r.skipped) return fail(expected, null, r.skipped);
@@ -1087,6 +1110,38 @@ const CHECKS = [
       return r.current_user === JIT_ROLE
         ? pass(expected, { endpoint: r.endpoint, current_user: r.current_user, ms: r.ms })
         : fail(expected, { endpoint: r.endpoint, current_user: r.current_user });
+    },
+  },
+  {
+    id: 'db_read_only_role',
+    group: 'jit',
+    matrix: ['DB-03'],
+    description: `A token minted with ?role=${READ_ONLY_ROLE} logs in through the pooler as ${READ_ONLY_ROLE}: reads succeed, writes fail with a permission error`,
+    run: (c) => {
+      const s = needResource(c);
+      if (s) return s;
+      const ro = c.dbReadOnly;
+      if (!ro) return skip('The read-only role was not probed.');
+      const expected = `current_user = ${READ_ONLY_ROLE}, read ok, write refused (${PERMISSION_ERROR_CODES.join(' or ')})`;
+      const t = ro.resource_token;
+      if (t?.skipped) return skip(t.skipped);
+      if (t?.error) {
+        const code = parseMintErrorCode(t.response_body);
+        const hint = code === 'invalid_role'
+          ? `The resource does not define the role ${READ_ONLY_ROLE}. Add it to the allowed roles in the resource customClaims.`
+          : MINT_ERROR_HINTS[code] ?? t.error;
+        return fail(`token with role ${READ_ONLY_ROLE}`, { status: t.status ?? null, code }, hint);
+      }
+      const r = ro.login;
+      if (!r) return skip('Postgres login was not attempted.');
+      if (r.skipped) return fail(expected, null, r.skipped);
+      if (r.error) return fail(expected, { endpoint: r.endpoint, error: r.error }, JIT_HINT);
+      const actual = { endpoint: r.endpoint, current_user: r.current_user, read: r.read ?? null, write: r.write ?? null };
+      if (r.current_user !== READ_ONLY_ROLE) return fail(expected, actual);
+      if (!r.read?.ok) return fail(expected, actual, `The read failed: ${r.read?.error ?? 'not run'}`);
+      if (r.write?.ok) return fail(expected, actual, 'The write succeeded, so the role is not read-only.');
+      if (!PERMISSION_ERROR_CODES.includes(r.write?.code)) return fail(expected, actual, `The write failed with ${r.write?.code ?? 'no code'}, not a permission error: ${r.write?.error ?? 'not run'}`);
+      return pass(expected, actual);
     },
   },
   {

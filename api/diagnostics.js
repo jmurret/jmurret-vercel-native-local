@@ -15,8 +15,12 @@ const {
   jwtHeader,
   safeClaims,
   resolveServerCredential,
+  resolveRoleCredential,
   resolveJitCredential,
   requestJitAccess,
+  READ_ONLY_ROLE,
+  POOLER_SESSION_PORT,
+  readWrite,
   exchangeResourceToken,
   loginWithToken,
   loginPooler,
@@ -175,19 +179,22 @@ async function runDiagnostics(req) {
       ? 'no Supabase client: Supabase URL is missing or invalid'
       : 'no Supabase client: resource token could not be minted',
   };
+  const readOnly = await resolveRoleCredential(server, READ_ONLY_ROLE);
   const noJitToken = noJitTokenResult(jit);
   const directHost = SUPABASE_URL_INFO.project_ref ? `db.${SUPABASE_URL_INFO.host}` : null;
   const isOidcPath = server.info.auth_path === 'vercel_oidc_marketplace';
   // Auth admin and Edge Functions with verify_jwt on need the exchanged token, so exchange before the probes.
   const exchange = await exchangeResourceToken(resourceToken);
-  const [v1, v2, jitApi, jitApiDefaultRole, jitLogin, jitLoginNoJit, directLogin, endUser] = await Promise.all([
+  const [v1, v2, jitApi, jitApiDefaultRole, jitLogin, jitLoginSession, jitLoginNoJit, readOnlyLogin, directLogin, endUser] = await Promise.all([
     gatewayProbes(server, makeClient, skipped, 'v1', exchange.token),
     gatewayProbes(server, gatewayClientFactory('v2'), skipped, 'v2', exchange.token),
     jitToken ? requestJitAccess(jitToken) : noJitToken,
     // Control: the default-role (service_role) token must not get JIT access to JIT_ROLE.
     resourceToken ? requestJitAccess(resourceToken) : noToken,
-    jitToken ? loginPooler(jitToken, '--jit=true') : noJitToken,
+    jitToken ? loginPooler(jitToken, '--jit=true', undefined, undefined, undefined, { queries: readWrite }) : noJitToken,
+    jitToken ? loginPooler(jitToken, '--jit=true', undefined, undefined, undefined, { port: POOLER_SESSION_PORT }) : noJitToken,
     jitToken ? loginPooler(jitToken) : noJitToken,
+    readOnly.token ? loginPooler(readOnly.token, '--jit=true', undefined, undefined, undefined, { role: READ_ONLY_ROLE, queries: readWrite }) : noJitTokenResult(readOnly),
     jitToken && directHost ? loginDirect(jitToken, directHost) : noJitToken,
     describeEndUser(req),
   ]);
@@ -218,9 +225,11 @@ async function runDiagnostics(req) {
       management_api: jitApi,
       management_api_default_role: jitApiDefaultRole,
       postgres_login: jitLogin,
+      postgres_login_session: jitLoginSession,
       postgres_login_no_jit: jitLoginNoJit,
       direct_login: directLogin,
     },
+    db_read_only: { resource_token: readOnly.info, login: readOnlyLogin },
     token_exchange: exchange.info,
     end_user: endUser,
   };

@@ -10,14 +10,17 @@
     "bootstrap": "bash scripts/bootstrap.sh",
     "bootstrap:local": "bash scripts/bootstrap-local.sh",
     "enable-jit": "bash scripts/enable-jit.sh",
-    "deploy-functions": "bash scripts/deploy-functions.sh"
+    "deploy-functions": "bash scripts/deploy-functions.sh",
+    "postinstall": "prisma generate"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@prisma/client": "^6.19.3",
     "@supabase/supabase-js": "^2.119.0",
     "@vercel/functions": "^3.11.3",
-    "pg": "^8.11.3"
+    "pg": "^8.11.3",
+    "prisma": "^6.19.3"
   }
 }

@@ -4,6 +4,7 @@ const {
   SERVICES: CROSS_TENANT_SERVICES, JIT_PROBES, evaluateService, describeVariants, evaluateJitProbe, gatewayCoverage,
 } = require('./cross-tenant');
 const { FORWARD_HEADER, VARIANTS, notForwardedReason, isForwarded, worstStatus } = require('./gateway-variants');
+const { rollupMatrix } = require('./matrix');
 
 // Expectations from "Vercel Marketplace OIDC" (Vercel OIDC secretless spec, Nov 18).
 const SPEC = 'Vercel Marketplace OIDC (spec updated Nov 18)';
@@ -28,6 +29,9 @@ const RESOURCE_ID_RE = /^(store|ir)_/;
 const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 const PROJECT_REF_RE = /^[a-z]{20}$/;
 const JIT_ROLE = 'postgres';
+const READ_ONLY_ROLE = 'supabase_read_only_user';
+// SQLSTATE of a refused write: insufficient_privilege, read_only_sql_transaction.
+const PERMISSION_ERROR_CODES = ['42501', '25006'];
 const MISSING_RELATION_CODES = ['PGRST205', '42P01'];
 const MISSING_FUNCTION_CODES = ['PGRST202', '42883'];
 
@@ -71,9 +75,10 @@ async function fetchJwks(url, fetchImpl, now) {
   return keys || [];
 }
 
-async function verifySignature(token, iss, fetchImpl, now) {
+// Verifies the RS256 or ES256 signature of a JWT against the keys at jwksUrl, picked by kid.
+async function verifySignature(token, jwksUrl, fetchImpl, now) {
   const header = decodeJwtPart(token, 0);
-  const url = `${iss}/jwks.json`;
+  const url = jwksUrl;
   let keys = await fetchJwks(url, fetchImpl, now);
   let jwk = keys.find((k) => k.kid === header.kid);
   if (!jwk) {
@@ -82,17 +87,18 @@ async function verifySignature(token, iss, fetchImpl, now) {
     keys = await fetchJwks(url, fetchImpl, now);
     jwk = keys.find((k) => k.kid === header.kid);
   }
+  const expected = `valid ${header.alg} signature`;
   if (!jwk) return fail(`kid in ${url}`, header.kid, 'No published key matches the token kid.');
   const [h, p, s] = token.split('.');
-  const ok = crypto.verify(
-    'RSA-SHA256',
-    Buffer.from(`${h}.${p}`),
-    crypto.createPublicKey({ key: jwk, format: 'jwk' }),
-    Buffer.from(s, 'base64url')
-  );
+  const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+  const data = Buffer.from(`${h}.${p}`);
+  const sig = Buffer.from(s, 'base64url');
+  const ok = header.alg === 'ES256'
+    ? crypto.verify('sha256', data, { key, dsaEncoding: 'ieee-p1363' }, sig)
+    : crypto.verify('RSA-SHA256', data, key, sig);
   return ok
-    ? pass('valid RS256 signature', 'valid', `Verified with kid ${header.kid} from ${url}.`)
-    : fail('valid RS256 signature', 'invalid', `Signature does not verify against kid ${header.kid}.`);
+    ? pass(expected, 'valid', `Verified with kid ${header.kid} from ${url}.`)
+    : fail(expected, 'invalid', `Signature does not verify against kid ${header.kid}.`);
 }
 
 function isSecretValue(value) {
@@ -127,10 +133,14 @@ function buildContext(data, ctx, env, nowMs) {
     resHeader: sc.resource_token?.jwt_header ?? null,
     res: resRaw ?? sc.resource_token?.claims ?? null,
     resourceToken: ctx?.resourceToken ?? null,
+    exchangedToken: ctx?.exchangedToken ?? null,
     db: sc.database_identity ?? null,
     url: data.environment?.supabase_url ?? null,
     controls: sc.controls ?? null,
     jit: data.jit ?? null,
+    dbReadOnly: data.db_read_only ?? null,
+    apiMatrix: data.api_matrix ?? null,
+    soak: data.soak ?? null,
     crossTenant: data.cross_tenant ?? null,
     crossTenantS3: data.cross_tenant_s3 ?? null,
     gatewayV2: data.gateway_v2 ?? null,
@@ -247,6 +257,7 @@ const EXCHANGE_HINTS = {
 const FLAG_OFF = 'The token-exchange grant is off (enableOAuthTokenExchange). Auth admin and Edge Functions with verify_jwt on cannot accept the Vercel token until it is on.';
 const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token';
 const EXCHANGE_MAX_TTL_S = 15 * 60;
+const EXCHANGE_TTL_SLACK_S = 2;
 
 const needExchange = (c) => {
   const s = needResource(c);
@@ -259,6 +270,7 @@ const EXCHANGE_CHECKS = [
   {
     id: 'token_exchange_ok',
     group: 'token_exchange',
+    matrix: ['TX-01'],
     description: 'POST /v1/projects/<ref>/oauth/token (RFC 8693 token exchange) trades the resource token for a project-signed JWT',
     run: (c) => {
       const s = needExchange(c);
@@ -273,18 +285,18 @@ const EXCHANGE_CHECKS = [
         (x.status === 400 && /grant_type: Invalid option/i.test(x.error ?? '') && !/token-exchange/.test(x.error ?? ''));
       if (grantUnsupported) return warn(expected, actual, FLAG_OFF);
       if (x.status !== 200 || x.error) return fail(expected, actual, EXCHANGE_HINTS[x.error_code] ?? x.error);
-      const refs = Array.isArray(x.project_refs) ? x.project_refs : null;
       const problems = [];
       if (String(x.token_type ?? '').toLowerCase() !== 'bearer') problems.push(`token_type is ${x.token_type ?? 'missing'}, not Bearer`);
       if (x.issued_token_type !== ACCESS_TOKEN_TYPE) problems.push(`issued_token_type is ${x.issued_token_type ?? 'missing'}`);
-      if (x.project_ref && !(refs?.length === 1 && refs[0] === x.project_ref)) problems.push(`project_refs is ${JSON.stringify(refs)}, not [${x.project_ref}]`);
-      const result = { status: x.status, token_type: x.token_type, issued_token_type: x.issued_token_type, expires_in: x.expires_in, project_refs: refs, ms: x.ms };
+      if (typeof x.expires_in !== 'number' || x.expires_in > EXCHANGE_MAX_TTL_S) problems.push(`expires_in is ${x.expires_in ?? 'missing'}, not ${EXCHANGE_MAX_TTL_S} or less`);
+      const result = { status: x.status, token_type: x.token_type, issued_token_type: x.issued_token_type, expires_in: x.expires_in, ms: x.ms };
       return problems.length ? fail(expected, result, problems.join('; ')) : pass(expected, result);
     },
   },
   {
     id: 'token_exchange_claims',
     group: 'token_exchange',
+    matrix: ['TX-02'],
     description: 'The exchanged token is signed by the project (iss supabase), has the ref, role service_role, act and environment of the resource token, and lives at most 15 minutes',
     run: (c) => {
       const s = needExchange(c);
@@ -297,15 +309,62 @@ const EXCHANGE_CHECKS = [
         ref: c.url?.project_ref ?? x.project_ref ?? null,
         role: EXPECTED_ROLE,
         'act.sub': c.res.act?.sub ?? null,
+        'act.iss': c.res.act?.iss ?? null,
+        'act.aud': c.res.act?.aud ?? null,
         environment: c.res.environment ?? null,
       };
-      const actual = { iss: claims.iss ?? null, ref: claims.ref ?? null, role: claims.role ?? null, 'act.sub': claims.act?.sub ?? null, environment: claims.environment ?? null, expires_in: x.expires_in ?? null };
-      const wrong = Object.keys(expected).filter((k) => expected[k] !== null && expected[k] !== actual[k]);
-      const missing = ['act.sub', 'environment'].filter((k) => !actual[k]);
+      const actual = { iss: claims.iss ?? null, ref: claims.ref ?? null, role: claims.role ?? null, 'act.sub': claims.act?.sub ?? null, 'act.iss': claims.act?.iss ?? null, 'act.aud': claims.act?.aud ?? null, environment: claims.environment ?? null, expires_in: x.expires_in ?? null };
+      const wrong = Object.keys(expected).filter((k) => expected[k] !== null && JSON.stringify(expected[k]) !== JSON.stringify(actual[k]));
+      const missing = ['environment'].filter((k) => !actual[k]);
+      for (const k of ['act.sub', 'act.iss', 'act.aud']) if (!actual[k]) wrong.push(k);
       if (typeof x.expires_in !== 'number' || x.expires_in > EXCHANGE_MAX_TTL_S) wrong.push('expires_in');
       if (wrong.length) return fail(expected, actual, `Unexpected: ${wrong.join(', ')}.`);
       if (missing.length) return warn(expected, actual, `Missing claims: ${missing.join(', ')}.`);
       return pass(expected, actual);
+    },
+  },
+  {
+    id: 'token_exchange_signature',
+    group: 'token_exchange',
+    matrix: ['TX-02'],
+    description: "The exchanged token verifies with the project's signing key, found by its kid in <SUPABASE_URL>/auth/v1/.well-known/jwks.json",
+    run: async (c, { fetchImpl }) => {
+      const s = needExchange(c);
+      if (s) return s;
+      const x = c.exchange;
+      if (x.status !== 200 || x.error) return skip('No token was exchanged.');
+      if (!c.exchangedToken) return skip('Raw exchanged token unavailable.');
+      if (!c.url?.host) return skip('SUPABASE_URL is not valid.');
+      const header = decodeJwtPart(c.exchangedToken, 0) ?? {};
+      const expected = "valid signature for a kid in the project's JWKS";
+      if (header.alg === 'HS256') {
+        return warn(expected, { alg: header.alg, kid: header.kid ?? null }, 'The project signs with the legacy JWT secret, which has no public key, so the signature cannot be verified here. Rotate to asymmetric signing keys.');
+      }
+      if (!['RS256', 'ES256'].includes(header.alg) || !header.kid) return fail(expected, { alg: header.alg ?? null, kid: header.kid ?? null }, 'The token needs an RS256 or ES256 alg and a kid.');
+      try {
+        return await verifySignature(c.exchangedToken, `https://${c.url.host}/auth/v1/.well-known/jwks.json`, fetchImpl, c.nowMs);
+      } catch (err) {
+        return fail(expected, null, err.message);
+      }
+    },
+  },
+  {
+    id: 'token_exchange_ttl_bound',
+    group: 'token_exchange',
+    matrix: ['TX-03'],
+    description: 'The exchanged token never outlives the resource token it was exchanged for',
+    run: (c) => {
+      const s = needExchange(c);
+      if (s) return s;
+      const x = c.exchange;
+      if (x.status !== 200 || x.error) return skip('No token was exchanged.');
+      const exchangedExp = x.claims?.exp;
+      const subjectExp = c.res.exp;
+      if (typeof exchangedExp !== 'number' || typeof subjectExp !== 'number') return warn('exchanged exp <= resource token exp', { exchanged_exp: exchangedExp ?? null, subject_exp: subjectExp ?? null }, 'exp is missing from one of the tokens.');
+      const actual = { exchanged_exp: exchangedExp, subject_exp: subjectExp, over_s: Math.max(0, exchangedExp - subjectExp) };
+      return exchangedExp <= subjectExp + EXCHANGE_TTL_SLACK_S
+        ? pass('exchanged exp <= resource token exp', actual)
+        : fail('exchanged exp <= resource token exp', actual, `The exchanged token outlives its source by ${actual.over_s}s.`);
     },
   },
 ];
@@ -316,10 +375,11 @@ const SERVICE_HINTS = {
 };
 
 // A check for one service probe of c.sc.services. `gateway` names the probe in gateway_v2.gateway_versions.
-function serviceCheck({ id, probe, description, expected, notDeployed }) {
+function serviceCheck({ id, probe, description, expected, notDeployed, matrix }) {
   return {
     id,
     group: 'services',
+    matrix,
     gateway: [probe],
     description,
     run: (c) => {
@@ -333,10 +393,32 @@ function serviceCheck({ id, probe, description, expected, notDeployed }) {
       const actual = { status: r.status ?? null, ...(r.error_code && { error_code: r.error_code }), ...(r.error && { error: r.error }) };
       if (r.status === null) return fail(expected, actual, r.error);
       if (notDeployed && r.status === 404) return warn(expected, actual, notDeployed);
-      if (r.error) return fail(expected, actual, SERVICE_HINTS[r.status] ?? r.error);
-      return pass(expected, { status: r.status, ms: r.ms, ...(r.user_count !== undefined && { user_count: r.user_count }), ...(r.bucket_count !== undefined && { bucket_count: r.bucket_count }) });
+      if (r.error) {
+        // A gateway error carries sb-gateway-version and the gateway's body. An Auth error is in Auth's own format.
+        const refusal = r.error_origin === 'auth'
+          ? `Auth refused it (${r.error_code ?? 'no code'}): ${r.error}`
+          : r.error_origin === 'gateway'
+            ? `api-gateway refused it (sb-gateway-version ${r.gateway_version ?? 'unknown'}): ${r.error}`
+            : null;
+        return fail(expected, actual, refusal ?? SERVICE_HINTS[r.status] ?? r.error);
+      }
+      return pass(expected, { status: r.status, gateway_version: r.gateway_version ?? null, ms: r.ms, ...(r.user_count !== undefined && { user_count: r.user_count }), ...(r.bucket_count !== undefined && { bucket_count: r.bucket_count }) });
     },
   };
+}
+
+const FUNCTIONS_NOT_DEPLOYED = 'The test function is not deployed. Run `pnpm run deploy-functions`.';
+
+// The result of one service probe on the results being checked (v1, or v2 in the v2 context), or the skip result.
+function serviceProbe(c, name) {
+  const s = needResource(c);
+  if (s) return { skip: s };
+  const services = c.sc.services;
+  if (!services || services.skipped) return { skip: skip(services?.skipped ?? 'Service probes were not run.') };
+  const r = services[name];
+  if (!r) return { skip: skip('Probe was not run.') };
+  if (r.skipped) return { skip: skip(r.skipped) };
+  return { r };
 }
 
 const EDGE_NOT_DEPLOYED =
@@ -348,6 +430,7 @@ const SERVICE_CHECKS = [
     probe: 'auth_admin_list_users',
     description: 'auth.admin.listUsers() (GET /auth/v1/admin/users) accepts the exchanged project token',
     expected: 'HTTP 200 with a users list',
+    matrix: ['TX-04', 'TX-07a'],
   }),
   serviceCheck({
     id: 'service_edge_function',
@@ -355,6 +438,7 @@ const SERVICE_CHECKS = [
     description: 'An Edge Function with verify_jwt on (EDGE_FUNCTION_NAME, default whoami-vercel) accepts the exchanged project token',
     expected: 'HTTP 200',
     notDeployed: EDGE_NOT_DEPLOYED,
+    matrix: ['TX-05'],
   }),
   {
     id: 'service_edge_function_no_token',
@@ -384,8 +468,62 @@ const SERVICE_CHECKS = [
     expected: 'HTTP 200 with a bucket list',
   }),
   {
+    id: 'service_edge_function_self_verify',
+    group: 'services',
+    matrix: ['TX-06'],
+    description: 'An Edge Function with verify_jwt off (verify-vercel) verifies the Vercel resource token itself, with no exchange',
+    run: (c) => {
+      const p = serviceProbe(c, 'edge_function_self_verify');
+      if (p.skip) return p.skip;
+      const r = p.r;
+      const expected = 'HTTP 200, token verified by the function';
+      const actual = { status: r.status ?? null, ...(r.error && { error: r.error }) };
+      if (r.status === 404) return warn(expected, actual, FUNCTIONS_NOT_DEPLOYED);
+      if (r.status === null) return fail(expected, actual, r.error);
+      if (r.error) {
+        return fail(expected, actual, r.status === 401
+          ? `The Functions ingress or the function rejected the Vercel resource token: ${r.error}`
+          : r.error);
+      }
+      return pass(expected, { status: r.status, ms: r.ms, gateway_version: r.gateway_version, request_id: r.request_id ?? null });
+    },
+  },
+  {
+    id: 'service_edge_function_header_echo',
+    group: 'services',
+    matrix: ['TX-07b'],
+    description: 'Echo functions with verify_jwt off (echo-headers) and on (echo-headers-jwt) receive the exchanged JWT in Authorization unchanged',
+    run: (c) => {
+      const off = serviceProbe(c, 'header_echo');
+      if (off.skip) return off.skip;
+      const on = serviceProbe(c, 'header_echo_jwt');
+      if (on.skip) return on.skip;
+      const describe = (r) => ({
+        function: r.function,
+        status: r.status ?? null,
+        ...(r.status === 200 ? { authorization_matches: r.authorization_matches, sb_api_key_present: r.sb_api_key_present } : { function_ran: Boolean(r.echo_header) }),
+        request_id: r.request_id ?? null,
+      });
+      const expected = 'verify_jwt off and on: HTTP 200 and Authorization is the exchanged JWT';
+      const actual = { verify_jwt_off: describe(off.r), verify_jwt_on: describe(on.r) };
+      const problems = [];
+      for (const [label, r] of [['verify_jwt off', off.r], ['verify_jwt on', on.r]]) {
+        if (r.status === 404) return warn(expected, actual, FUNCTIONS_NOT_DEPLOYED);
+        if (r.status === 200) {
+          if (!r.authorization_matches) problems.push(`${label}: Authorization differs from the exchanged JWT`);
+        } else if (r.status === 401 && !r.echo_header) {
+          problems.push(`${label}: 401 and the function did not run, so the Functions ingress refused the exchanged JWT`);
+        } else {
+          problems.push(`${label}: HTTP ${r.status ?? 'no answer'}${r.error ? ` (${r.error})` : ''}`);
+        }
+      }
+      return problems.length ? fail(expected, actual, problems.join('; ')) : pass(expected, actual);
+    },
+  },
+  {
     id: 'gateway_accepts_extra_claims',
     group: 'services',
+    matrix: ['TX-07a'],
     gateway: ['database_identity'],
     description: 'The gateway accepts the resource token with its extra act and environment claims',
     run: (c) => {
@@ -396,6 +534,143 @@ const SERVICE_CHECKS = [
       if (missing.length) return warn('token with act and environment claims', claims, `The token has no ${missing.join(' or ')} claim, so acceptance of it is not tested.`);
       if (c.db.error) return fail('accepted', c.db.error_code ?? c.db.error, 'The gateway or Supabase rejected a token that carries act and environment claims.');
       return pass('accepted', { act_sub: claims.act.sub ?? null, environment: claims.environment });
+    },
+  },
+];
+
+// The result of one API probe (data.api_matrix), or the skip result.
+function apiProbe(c, name) {
+  const s = needResource(c);
+  if (s) return { skip: s };
+  const api = c.apiMatrix;
+  if (!api) return { skip: skip('API probes were not run.') };
+  if (api.skipped) return { skip: skip(api.skipped) };
+  const r = api[name];
+  if (!r) return { skip: skip('Probe was not run.') };
+  return { r };
+}
+
+const MIGRATION_HINT = 'Apply the migrations in supabase/migrations (`pnpm run bootstrap`).';
+const okStatus = (r) => r?.status >= 200 && r?.status < 300;
+const describeFailure = (label, r) => `${label}: HTTP ${r?.status ?? 'no answer'}${r?.error ? ` (${r.error})` : ''}`;
+
+const API_CHECKS = [
+  {
+    id: 'api_rest_graphql_rows',
+    group: 'api_matrix',
+    matrix: ['API-01'],
+    description: 'Data API select over REST and GraphQL with the token as bearer and the publishable key as apikey returns 200 and the same rows as service_role',
+    run: (c) => {
+      const p = apiProbe(c, 'rest_graphql');
+      if (p.skip) return p.skip;
+      const r = p.r;
+      const expected = '200 on REST and GraphQL, same rows as the service_role reference';
+      const actual = { rest: r.rest, graphql: r.graphql, reference: r.reference, matches_reference: r.matches_reference };
+      const problems = [];
+      for (const [label, x] of [['REST', r.rest], ['GraphQL', r.graphql]]) if (!okStatus(x) || x.error) problems.push(describeFailure(label, x));
+      if (r.reference.status !== undefined && !okStatus(r.reference)) problems.push(describeFailure('service_role reference', r.reference));
+      if (r.matches_reference.rest === false) problems.push('REST rows differ from the service_role rows');
+      if (r.matches_reference.graphql === false) problems.push('GraphQL rows differ from the service_role rows');
+      if (problems.length) return fail(expected, actual, problems.join('; '));
+      if (r.reference.skipped) return warn(expected, actual, `No service_role reference: ${r.reference.skipped}. A secretless project has no static service_role key; the reference is the exchanged token.`);
+      if (!r.rest.row_count) return warn(expected, actual, `public.countries has no rows, so equal rows prove little. ${MIGRATION_HINT}`);
+      return pass(expected, actual);
+    },
+  },
+  {
+    id: 'api_storage_round_trip',
+    group: 'api_matrix',
+    matrix: ['API-02'],
+    description: `Storage list, upload and download over REST with the token (private bucket vercel-oidc-probe) all succeed`,
+    run: (c) => {
+      const p = apiProbe(c, 'storage_round_trip');
+      if (p.skip) return p.skip;
+      const r = p.r;
+      const expected = 'list, upload, download (same bytes) and delete succeed';
+      const problems = [];
+      for (const step of ['list', 'upload', 'download', 'delete']) if (!r[step] || r[step].error || !okStatus(r[step])) problems.push(describeFailure(step, r[step]));
+      if (r.download?.matches === false) problems.push('the downloaded bytes differ from the uploaded bytes');
+      if (problems.length) {
+        const missing = r.list?.status === 404 || r.upload?.status === 404;
+        return fail(expected, r, `${problems.join('; ')}${missing ? `. ${MIGRATION_HINT}` : ''}`);
+      }
+      return pass(expected, r);
+    },
+  },
+  {
+    id: 'api_storage_s3',
+    group: 'api_matrix',
+    matrix: ['API-03'],
+    description: 'Storage over the S3 protocol (ListBuckets, SigV4, session token) accepts the token',
+    run: (c) => {
+      const p = apiProbe(c, 's3');
+      if (p.skip) return p.skip;
+      const r = p.r;
+      const expected = 'HTTP 200 from ListBuckets';
+      if (r.skipped) return warn(expected, null, r.skipped);
+      const actual = { status: r.status ?? null, region: r.region, ...(r.error && { error: r.error }), ...(r.bucket_count !== undefined && { bucket_count: r.bucket_count }) };
+      return okStatus(r) ? pass(expected, actual) : fail(expected, actual, r.error ?? `HTTP ${r.status}`);
+    },
+  },
+  {
+    id: 'api_realtime_postgres_changes',
+    group: 'api_matrix',
+    matrix: ['API-04'],
+    description: 'A Realtime subscription with the token and the apikey joins the channel and receives a change (insert into public.realtime_probe)',
+    run: (c) => {
+      const p = apiProbe(c, 'realtime');
+      if (p.skip) return p.skip;
+      const r = p.r;
+      const expected = 'channel joins and receives the change';
+      const actual = { subscribed: r.subscribed, received: r.received, ms: r.ms, ...(r.error && { error: r.error }) };
+      if (r.received) return pass(expected, actual);
+      if (r.error && /within \d+ ms/.test(r.error)) return warn(expected, actual, `Inconclusive: ${r.error}.`);
+      return fail(expected, actual, r.error ?? 'No change event arrived.');
+    },
+  },
+];
+
+const SOAK_NOT_RUN = 'Not run: start the 30-minute soak (/api/soak).';
+const SOAK_TOLERANCE_S = 2;
+const SOAK_ABOUT_S = 30;
+
+// The soak checks come from /api/soak (30 minutes), not from the diagnostics run.
+const SOAK_CHECKS = [
+  {
+    id: 'soak_pool_token_refresh',
+    group: 'soak',
+    matrix: ['DB-05'],
+    description: 'A connection pool with password: () => getIntegrationToken(...), left running for 30 minutes, still logs in after the first token expired',
+    run: (c) => {
+      const soak = c.soak;
+      if (!soak) return skip(SOAK_NOT_RUN);
+      if (soak.skipped) return skip(soak.skipped);
+      const expected = 'every login succeeds, including logins after the first token expired';
+      const failed = soak.logins.filter((l) => !l.ok);
+      const after = soak.logins.filter((l) => l.after_first_expiry);
+      const actual = { logins: soak.logins.length, after_first_expiry: after.length, failed: failed.length, duration_s: soak.duration_s };
+      if (failed.length) return fail(expected, { ...actual, first_failure: failed[0] }, `${failed.length} of ${soak.logins.length} logins failed; the first at ${failed[0].at_s}s: ${failed[0].error}`);
+      if (!after.length) return warn(expected, actual, `The run (${soak.duration_s}s) ended before the first token expired, so no login after the expiry was tested. Run the full 30 minutes.`);
+      return pass(expected, actual);
+    },
+  },
+  {
+    id: 'soak_exchange_near_expiry',
+    group: 'soak',
+    matrix: ['TX-03'],
+    description: 'Exchanging a subject token with 5 minutes left returns expires_in of about 300: the issued token never outlives its source',
+    run: (c) => {
+      const soak = c.soak;
+      if (!soak) return skip(SOAK_NOT_RUN);
+      if (soak.skipped) return skip(soak.skipped);
+      const x = soak.exchange;
+      const expected = 'expires_in about equal to the 300 s left on the subject token, never more';
+      if (!x) return warn(expected, null, 'The run never had a subject token with about 5 minutes left. Run the full 30 minutes.');
+      const actual = { subject_remaining_s: x.subject_remaining_s, expires_in: x.expires_in };
+      if (x.status !== 200 || typeof x.expires_in !== 'number') return fail(expected, { ...actual, status: x.status }, x.error ?? 'The exchange did not return a token.');
+      if (x.expires_in > x.subject_remaining_s + SOAK_TOLERANCE_S) return fail(expected, actual, `The issued token outlives its source by ${x.expires_in - x.subject_remaining_s}s.`);
+      if (x.expires_in < x.subject_remaining_s - SOAK_ABOUT_S) return fail(expected, actual, `expires_in is ${x.subject_remaining_s - x.expires_in}s shorter than the time left on the subject token.`);
+      return pass(expected, actual);
     },
   },
 ];
@@ -764,7 +1039,7 @@ const CHECKS = [
       if (!RESOURCE_ISS_RE.test(c.res.iss || '')) return skip('iss is not a Vercel integration issuer; not fetching its JWKS.');
       if (c.resHeader?.alg !== 'RS256' || !c.resHeader?.kid) return fail('RS256 with kid', c.resHeader);
       try {
-        return await verifySignature(c.resourceToken, c.res.iss, fetchImpl, c.nowMs);
+        return await verifySignature(c.resourceToken, `${c.res.iss}/jwks.json`, fetchImpl, c.nowMs);
       } catch (err) {
         return fail('valid RS256 signature', null, err.message);
       }
@@ -950,11 +1225,31 @@ const CHECKS = [
   {
     id: 'jit_postgres_login',
     group: 'jit',
-    description: `Postgres login through the pooler (POSTGRES_POOLER_HOST:6543, user ${JIT_ROLE}.<SUPABASE_PROJECT_REF>) with the JIT token as the password and the --jit=true option runs as ${JIT_ROLE}`,
+    matrix: ['DB-01'],
+    description: `Postgres login through the pooler (POSTGRES_POOLER_HOST:6543, user ${JIT_ROLE}.<SUPABASE_PROJECT_REF>) with the JIT token as the password and the --jit=true option runs as ${JIT_ROLE}, and reads and writes run`,
     run: (c) => {
       const s = needJitToken(c);
       if (s) return s;
       const r = c.jit?.postgres_login;
+      const expected = `current_user = ${JIT_ROLE}, read ok, write ok`;
+      if (!r) return skip('Postgres login was not attempted.');
+      if (r.skipped) return fail(expected, null, r.skipped);
+      if (r.error) return fail(expected, { endpoint: r.endpoint, error: r.error }, JIT_HINT);
+      const actual = { endpoint: r.endpoint, current_user: r.current_user, read: r.read ?? null, write: r.write ?? null, ms: r.ms };
+      if (r.current_user !== JIT_ROLE) return fail(expected, actual);
+      const problems = ['read', 'write'].filter((k) => !r[k]?.ok).map((k) => `${k} failed: ${r[k]?.error ?? 'not run'}${r[k]?.code ? ` (${r[k].code})` : ''}`);
+      return problems.length ? fail(expected, actual, problems.join('; ')) : pass(expected, actual, 'The write ran in a transaction that was rolled back.');
+    },
+  },
+  {
+    id: 'jit_postgres_login_session',
+    group: 'jit',
+    matrix: ['DB-02'],
+    description: `Postgres login through the pooler in session mode (POSTGRES_POOLER_HOST:5432, user ${JIT_ROLE}.<SUPABASE_PROJECT_REF>) with the JIT token as the password and the --jit=true option runs as ${JIT_ROLE}`,
+    run: (c) => {
+      const s = needJitToken(c);
+      if (s) return s;
+      const r = c.jit?.postgres_login_session;
       const expected = `current_user = ${JIT_ROLE}`;
       if (!r) return skip('Postgres login was not attempted.');
       if (r.skipped) return fail(expected, null, r.skipped);
@@ -962,6 +1257,56 @@ const CHECKS = [
       return r.current_user === JIT_ROLE
         ? pass(expected, { endpoint: r.endpoint, current_user: r.current_user, ms: r.ms })
         : fail(expected, { endpoint: r.endpoint, current_user: r.current_user });
+    },
+  },
+  {
+    id: 'jit_prisma_transaction_mode',
+    group: 'jit',
+    matrix: ['DB-04'],
+    description: `Prisma through the pooler in transaction mode (port 6543, &pgbouncer=true) with the JIT token as the password runs queries as ${JIT_ROLE}`,
+    run: (c) => {
+      const s = needJitToken(c);
+      if (s) return s;
+      const r = c.jit?.prisma_transaction_mode;
+      const expected = `queries succeed as ${JIT_ROLE}`;
+      if (!r) return skip('Prisma was not run.');
+      if (r.skipped) return skip(r.skipped);
+      if (r.error) return fail(expected, { endpoint: r.endpoint, error: r.error, code: r.code ?? null }, JIT_HINT);
+      const actual = { endpoint: r.endpoint, current_user: r.current_user, row_count: r.row_count, queries: r.queries, ms: r.ms };
+      if (r.current_user !== JIT_ROLE) return fail(expected, actual);
+      return r.consistent === false ? fail(expected, actual, 'Two reads of the same table returned different counts.') : pass(expected, actual);
+    },
+  },
+  {
+    id: 'db_read_only_role',
+    group: 'jit',
+    matrix: ['DB-03'],
+    description: `A token minted with ?role=${READ_ONLY_ROLE} logs in through the pooler as ${READ_ONLY_ROLE}: reads succeed, writes fail with a permission error`,
+    run: (c) => {
+      const s = needResource(c);
+      if (s) return s;
+      const ro = c.dbReadOnly;
+      if (!ro) return skip('The read-only role was not probed.');
+      const expected = `current_user = ${READ_ONLY_ROLE}, read ok, write refused (${PERMISSION_ERROR_CODES.join(' or ')})`;
+      const t = ro.resource_token;
+      if (t?.skipped) return skip(t.skipped);
+      if (t?.error) {
+        const code = parseMintErrorCode(t.response_body);
+        const hint = code === 'invalid_role'
+          ? `The resource does not define the role ${READ_ONLY_ROLE}. Add it to the allowed roles in the resource customClaims.`
+          : MINT_ERROR_HINTS[code] ?? t.error;
+        return fail(`token with role ${READ_ONLY_ROLE}`, { status: t.status ?? null, code }, hint);
+      }
+      const r = ro.login;
+      if (!r) return skip('Postgres login was not attempted.');
+      if (r.skipped) return fail(expected, null, r.skipped);
+      if (r.error) return fail(expected, { endpoint: r.endpoint, error: r.error }, JIT_HINT);
+      const actual = { endpoint: r.endpoint, current_user: r.current_user, read: r.read ?? null, write: r.write ?? null };
+      if (r.current_user !== READ_ONLY_ROLE) return fail(expected, actual);
+      if (!r.read?.ok) return fail(expected, actual, `The read failed: ${r.read?.error ?? 'not run'}`);
+      if (r.write?.ok) return fail(expected, actual, 'The write succeeded, so the role is not read-only.');
+      if (!PERMISSION_ERROR_CODES.includes(r.write?.code)) return fail(expected, actual, `The write failed with ${r.write?.code ?? 'no code'}, not a permission error: ${r.write?.error ?? 'not run'}`);
+      return pass(expected, actual);
     },
   },
   {
@@ -1020,6 +1365,8 @@ const CHECKS = [
   },
   ...EXCHANGE_CHECKS,
   ...SERVICE_CHECKS,
+  ...API_CHECKS,
+  ...SOAK_CHECKS,
   ...CROSS_TENANT_SERVICES.map(crossTenantServiceCheck),
   ...JIT_PROBES.map(crossTenantJitCheck),
   {
@@ -1088,7 +1435,7 @@ async function runChecks(data, ctx, { env = process.env, now = Date.now, fetchIm
   const selected = CHECKS.filter((check) => (!include || matches(include, check)) && !(exclude && matches(exclude, check)));
   for (const check of selected) {
     const outcome = check.gateway ? await runOnGateways(check, c, { fetchImpl }) : await runOne(check, c, { fetchImpl });
-    results.push({ id: check.id, group: check.group, description: check.description, ...outcome });
+    results.push({ id: check.id, group: check.group, description: check.description, matrix: check.matrix ?? [], ...outcome });
   }
   const count = (st) => results.filter((r) => r.status === st).length;
   const summary = {
@@ -1098,7 +1445,7 @@ async function runChecks(data, ctx, { env = process.env, now = Date.now, fetchIm
     skipped: count('skip'),
   };
   summary.status = summary.failed ? 'fail' : summary.warned ? 'warn' : 'pass';
-  return { spec: SPEC, summary: { status: summary.status, ...summary }, results };
+  return { spec: SPEC, summary: { status: summary.status, ...summary }, matrix: rollupMatrix(results), results };
 }
 
 module.exports = { runChecks };

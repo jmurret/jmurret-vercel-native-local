@@ -1,6 +1,9 @@
 const dns = require('node:dns');
 const { runChecks } = require('../checks');
 const { runServiceProbes } = require('../service-probes');
+const { runPrismaProbe } = require('../prisma-probe');
+const { runApiProbes } = require('../api-probes');
+const { collectRequests, networkingReport } = require('../networking');
 const {
   JIT_ROLE,
   SUPABASE_URL,
@@ -15,8 +18,14 @@ const {
   jwtHeader,
   safeClaims,
   resolveServerCredential,
+  resolveRoleCredential,
   resolveJitCredential,
   requestJitAccess,
+  READ_ONLY_ROLE,
+  POOLER_SESSION_PORT,
+  readWrite,
+  ownS3Key,
+  poolerRegion,
   exchangeResourceToken,
   loginWithToken,
   loginPooler,
@@ -175,25 +184,43 @@ async function runDiagnostics(req) {
       ? 'no Supabase client: Supabase URL is missing or invalid'
       : 'no Supabase client: resource token could not be minted',
   };
+  const readOnly = await resolveRoleCredential(server, READ_ONLY_ROLE);
   const noJitToken = noJitTokenResult(jit);
   const directHost = SUPABASE_URL_INFO.project_ref ? `db.${SUPABASE_URL_INFO.host}` : null;
   const isOidcPath = server.info.auth_path === 'vercel_oidc_marketplace';
   // Auth admin and Edge Functions with verify_jwt on need the exchanged token, so exchange before the probes.
   const exchange = await exchangeResourceToken(resourceToken);
-  const [v1, v2, jitApi, jitApiDefaultRole, jitLogin, jitLoginNoJit, directLogin, endUser] = await Promise.all([
+  const [v1, v2, jitApi, jitApiDefaultRole, jitLogin, jitLoginSession, jitLoginNoJit, readOnlyLogin, prismaProbe, apiProbes, directLogin, endUser] = await Promise.all([
     gatewayProbes(server, makeClient, skipped, 'v1', exchange.token),
     gatewayProbes(server, gatewayClientFactory('v2'), skipped, 'v2', exchange.token),
     jitToken ? requestJitAccess(jitToken) : noJitToken,
     // Control: the default-role (service_role) token must not get JIT access to JIT_ROLE.
     resourceToken ? requestJitAccess(resourceToken) : noToken,
-    jitToken ? loginPooler(jitToken, '--jit=true') : noJitToken,
+    jitToken ? loginPooler(jitToken, '--jit=true', undefined, undefined, undefined, { queries: readWrite }) : noJitToken,
+    jitToken ? loginPooler(jitToken, '--jit=true', undefined, undefined, undefined, { port: POOLER_SESSION_PORT }) : noJitToken,
     jitToken ? loginPooler(jitToken) : noJitToken,
+    readOnly.token ? loginPooler(readOnly.token, '--jit=true', undefined, undefined, undefined, { role: READ_ONLY_ROLE, queries: readWrite }) : noJitTokenResult(readOnly),
+    jitToken ? runPrismaProbe({ token: jitToken }) : noJitToken,
+    runApiProbes({
+      baseUrl: SUPABASE_URL,
+      ref: SUPABASE_URL_INFO.project_ref,
+      apikey: server.ctx?.apikey,
+      resourceToken,
+      exchangedToken: exchange.token,
+      s3Key: ownS3Key(),
+      region: poolerRegion(process.env.POSTGRES_POOLER_HOST),
+    }),
     jitToken && directHost ? loginDirect(jitToken, directHost) : noJitToken,
     describeEndUser(req),
   ]);
 
+  const timestamp = new Date().toISOString();
+  const networking = () => {
+    const requests = collectRequests({ exchange, v1, v2, api: apiProbes });
+    return { requests, report: networkingReport({ ref: SUPABASE_URL_INFO.project_ref, timestamp, requests }) };
+  };
   const data = {
-    timestamp: new Date().toISOString(),
+    timestamp,
     environment: {
       vercel_env: process.env.VERCEL_ENV ?? null,
       vercel_region: process.env.VERCEL_REGION ?? null,
@@ -218,13 +245,18 @@ async function runDiagnostics(req) {
       management_api: jitApi,
       management_api_default_role: jitApiDefaultRole,
       postgres_login: jitLogin,
+      postgres_login_session: jitLoginSession,
       postgres_login_no_jit: jitLoginNoJit,
+      prisma_transaction_mode: prismaProbe,
       direct_login: directLogin,
     },
+    api_matrix: apiProbes,
+    networking: networking(),
+    db_read_only: { resource_token: readOnly.info, login: readOnlyLogin },
     token_exchange: exchange.info,
     end_user: endUser,
   };
-  const checks = await runChecks(data, server.ctx, { exclude: ['cross_tenant'] });
+  const checks = await runChecks(data, { ...server.ctx, exchangedToken: exchange.token }, { exclude: ['cross_tenant'] });
   return { data, checks };
 }
 

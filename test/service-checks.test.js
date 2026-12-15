@@ -130,17 +130,23 @@ const xdata = (exchange, claims = { act: { sub: 'owner:t:project:p:environment:p
   oidcData({ server_credential: { auth_path: 'vercel_oidc_marketplace', resource_token: { claims: { role: 'service_role', ...claims } } }, token_exchange: exchange });
 const GOOD = {
   status: 200, ms: 40, project_ref: REF, token_type: 'Bearer', issued_token_type: 'urn:ietf:params:oauth:token-type:access_token',
-  expires_in: 900, project_refs: [REF],
-  claims: { iss: 'supabase', ref: REF, role: 'service_role', act: { sub: 'owner:t:project:p:environment:production' }, environment: 'production' },
+  expires_in: 900,
+  claims: { iss: 'supabase', ref: REF, role: 'service_role', act: { sub: 'owner:t:project:p:environment:production', iss: 'https://oidc.vercel.com/t', aud: REF }, environment: 'production' },
 };
+
+test('token_exchange_claims fails when the ref claim is another project', async () => {
+  const other = await check('token_exchange_claims', { data: xdata({ ...GOOD, claims: { ...GOOD.claims, ref: 'zzzzzzzzzzzzzzzzzzzz' } }), ctx });
+  assert.equal(other.status, 'fail');
+  assert.match(other.detail, /ref/);
+});
 
 test('token_exchange_ok passes on a well-formed response and fails on a wrong shape', async () => {
   assert.equal((await check('token_exchange_ok', { data: xdata(GOOD), ctx })).status, 'pass');
-  const other = await check('token_exchange_ok', { data: xdata({ ...GOOD, project_refs: ['zzzzzzzzzzzzzzzzzzzz'] }), ctx });
-  assert.equal(other.status, 'fail');
-  assert.match(other.detail, /project_refs/);
   const type = await check('token_exchange_ok', { data: xdata({ ...GOOD, token_type: 'mac' }), ctx });
   assert.equal(type.status, 'fail');
+  const long = await check('token_exchange_ok', { data: xdata({ ...GOOD, expires_in: 901 }), ctx });
+  assert.equal(long.status, 'fail');
+  assert.match(long.detail, /expires_in/);
 });
 
 test('token_exchange_ok: invalid_grant fails with a hint, a flag-off 404 warns, a network error fails', async () => {
@@ -171,4 +177,131 @@ test('token_exchange_claims compares the exchanged token with the resource token
   const long = await check('token_exchange_claims', { data: xdata({ ...GOOD, expires_in: 3600 }), ctx });
   assert.match(long.detail, /expires_in/);
   assert.equal((await check('token_exchange_claims', { data: xdata({ status: 400, error: 'x' }), ctx })).status, 'skip');
+});
+
+test('token_exchange_claims fails when act.iss or act.aud is missing', async () => {
+  const act = { sub: 'owner:t:project:p:environment:production' };
+  const r = await check('token_exchange_claims', { data: xdata({ ...GOOD, claims: { ...GOOD.claims, act } }), ctx });
+  assert.equal(r.status, 'fail');
+  assert.match(r.detail, /act\.iss/);
+  assert.match(r.detail, /act\.aud/);
+});
+
+const crypto = require('node:crypto');
+const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+
+function signedJwt(alg, kid = 'k1') {
+  const { publicKey, privateKey } = alg === 'ES256'
+    ? crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' })
+    : crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const body = `${b64({ alg, kid, typ: 'JWT' })}.${b64({ iss: 'supabase', exp: 2000 })}`;
+  const sig = alg === 'ES256'
+    ? crypto.sign('sha256', Buffer.from(body), { key: privateKey, dsaEncoding: 'ieee-p1363' })
+    : crypto.sign('RSA-SHA256', Buffer.from(body), privateKey);
+  const jwks = { keys: [{ ...publicKey.export({ format: 'jwk' }), kid, alg }] };
+  return { token: `${body}.${sig.toString('base64url')}`, jwks };
+}
+const jwksFetch = (jwks, urls = []) => async (url) => {
+  urls.push(url);
+  return { ok: true, status: 200, json: async () => jwks, headers: { get: () => null } };
+};
+
+test('token_exchange_signature verifies ES256 and RS256 tokens against the project JWKS', async () => {
+  for (const alg of ['ES256', 'RS256']) {
+    // The JWKS cache is per URL, so each algorithm needs its own kid.
+    const { token, jwks } = signedJwt(alg, `kid-${alg}`);
+    const urls = [];
+    const r = await check('token_exchange_signature', { data: xdata(GOOD), ctx: { ...ctx, exchangedToken: token }, fetchImpl: jwksFetch(jwks, urls) });
+    assert.equal(r.status, 'pass', alg);
+    assert.equal(urls[0], `https://${REF}.supabase.co/auth/v1/.well-known/jwks.json`);
+  }
+});
+
+test('token_exchange_signature fails on a tampered token and on an unknown kid, warns on HS256', async () => {
+  const { token, jwks } = signedJwt('ES256');
+  const [h, p, s] = token.split('.');
+  const tampered = `${h}.${b64({ iss: 'supabase', exp: 9999 })}.${s}`;
+  const bad = await check('token_exchange_signature', { data: xdata(GOOD), ctx: { ...ctx, exchangedToken: tampered }, fetchImpl: jwksFetch(jwks) });
+  assert.equal(bad.status, 'fail');
+  const other = signedJwt('ES256', 'other-kid');
+  const unknown = await check('token_exchange_signature', { data: xdata(GOOD), ctx: { ...ctx, exchangedToken: other.token }, fetchImpl: jwksFetch(jwks) });
+  assert.equal(unknown.status, 'fail');
+  assert.match(unknown.detail, /kid/);
+  const hs = `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({})}.x`;
+  const legacy = await check('token_exchange_signature', { data: xdata(GOOD), ctx: { ...ctx, exchangedToken: hs } });
+  assert.equal(legacy.status, 'warn');
+  assert.equal((await check('token_exchange_signature', { data: xdata({ status: 400, error: 'x' }), ctx })).status, 'skip');
+});
+
+test('token_exchange_ttl_bound fails when the exchanged token outlives the resource token', async () => {
+  const withExp = (exchanged) => xdata({ ...GOOD, claims: { ...GOOD.claims, exp: exchanged } }, { act: { sub: 's' }, environment: 'production', exp: 1000 });
+  assert.equal((await check('token_exchange_ttl_bound', { data: withExp(1000), ctx })).status, 'pass');
+  assert.equal((await check('token_exchange_ttl_bound', { data: withExp(400), ctx })).status, 'pass');
+  const over = await check('token_exchange_ttl_bound', { data: withExp(1500), ctx });
+  assert.equal(over.status, 'fail');
+  assert.match(over.detail, /500s/);
+  assert.equal((await check('token_exchange_ttl_bound', { data: xdata(GOOD), ctx })).status, 'warn');
+});
+
+const echoOk = (name, over = {}) => ({ ...OK, function: name, authorization_matches: true, apikey_present: true, sb_api_key_present: false, ...over });
+const withProbes = (extra) => data({ v1: probes(extra) });
+
+test('TX-06: the self-verifying function passes on 200, warns when missing, fails when the token is refused', async () => {
+  const run = (p) => check('service_edge_function_self_verify', { data: withProbes({ edge_function_self_verify: p }), ctx });
+  assert.equal((await run({ ...OK, function: 'verify-vercel' })).status, 'pass');
+  assert.equal((await run({ status: 404, error: 'not found' })).status, 'warn');
+  const refused = await run({ status: 401, error: 'Invalid JWT' });
+  assert.equal(refused.status, 'fail');
+  assert.match(refused.detail, /rejected the Vercel resource token/);
+  assert.equal((await run({ ...OK, error: 'the function did not verify the token' })).status, 'fail');
+  assert.equal((await check('service_edge_function_self_verify', { data: data(), ctx })).status, 'skip');
+});
+
+test('TX-07b: the echo shows the exchanged JWT unchanged with verify_jwt off and on', async () => {
+  const run = (off, on) => check('service_edge_function_header_echo', {
+    data: withProbes({ header_echo: off, header_echo_jwt: on }), ctx,
+  });
+  assert.equal((await run(echoOk('echo-headers'), echoOk('echo-headers-jwt'))).status, 'pass');
+  const changed = await run(echoOk('echo-headers', { authorization_matches: false }), echoOk('echo-headers-jwt'));
+  assert.equal(changed.status, 'fail');
+  assert.match(changed.detail, /verify_jwt off: Authorization differs/);
+  const ingress = await run(echoOk('echo-headers'), { status: 401, echo_header: false, error: 'Invalid JWT', function: 'echo-headers-jwt' });
+  assert.equal(ingress.status, 'fail');
+  assert.match(ingress.detail, /Functions ingress refused/);
+  assert.equal((await run({ status: 404 }, { status: 404 })).status, 'warn');
+  const skipped = { skipped: 'Functions go through api-gateway v1 only' };
+  assert.equal((await run(skipped, skipped)).status, 'skip');
+});
+
+test('the echo probes run on v1 only, and skip on v2', async () => {
+  const seen = [];
+  const fetchImpl = async (url) => {
+    seen.push(new URL(url).pathname);
+    return { status: 200, headers: { get: () => null }, text: async () => '{}' };
+  };
+  const args = { baseUrl: 'https://x.supabase.co', apikey: 'k', resourceToken: 'r', exchangedToken: 'e', fetchImpl };
+  const v1 = await runServiceProbes({ ...args, variant: 'v1' });
+  const v2 = await runServiceProbes({ ...args, variant: 'v2' });
+  assert.ok(seen.includes('/functions/v1/echo-headers'));
+  assert.equal(v1.header_echo.function, 'echo-headers');
+  assert.match(v2.header_echo.skipped, /v1 only/);
+  assert.match(v2.edge_function_self_verify.skipped, /v1 only/);
+});
+
+test('TX-07a: a refusal names the gateway and its version, or Auth and its own error code', async () => {
+  const run = (over) => check('service_auth_admin_list_users', { data: data({ v1: probes({ auth_admin_list_users: over }), v2: probes() }), ctx });
+  const gw = await run({ status: 401, gateway_version: 'v1', error_origin: 'gateway', error: 'Invalid authentication credentials' });
+  assert.equal(gw.status, 'fail');
+  assert.match(gw.detail, /api-gateway refused it \(sb-gateway-version v1\): Invalid authentication credentials/);
+  const auth = await run({ status: 403, gateway_version: 'v1', error_origin: 'auth', error_code: 'not_admin', error: 'User not allowed' });
+  assert.match(auth.detail, /Auth refused it \(not_admin\): User not allowed/);
+});
+
+test('the auth admin probe tells an Auth error body from a gateway body', async () => {
+  const answer = (body) => async () => ({ status: 401, headers: { get: () => 'v1' }, text: async () => JSON.stringify(body) });
+  const args = { baseUrl: 'https://x.supabase.co', apikey: 'k', resourceToken: 'r', exchangedToken: 'e', variant: 'v1' };
+  const auth = await runServiceProbes({ ...args, fetchImpl: answer({ code: 401, error_code: 'bad_jwt', msg: 'invalid JWT' }) });
+  assert.equal(auth.auth_admin_list_users.error_origin, 'auth');
+  const gateway = await runServiceProbes({ ...args, fetchImpl: answer({ message: 'Invalid authentication credentials' }) });
+  assert.equal(gateway.auth_admin_list_users.error_origin, 'gateway');
 });

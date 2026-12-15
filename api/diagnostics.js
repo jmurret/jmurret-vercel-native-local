@@ -3,6 +3,7 @@ const { runChecks } = require('../checks');
 const { runServiceProbes } = require('../service-probes');
 const { runPrismaProbe } = require('../prisma-probe');
 const { runApiProbes } = require('../api-probes');
+const { runNegativeProbes } = require('../negative-probes');
 const { collectRequests, networkingReport } = require('../networking');
 const {
   JIT_ROLE,
@@ -10,6 +11,7 @@ const {
   SUPABASE_URL_INFO,
   KEY_ENV_VARS,
   ANON_KEY_ENV_VARS,
+  ownS3KeyIssue,
   CLIENT_OPTIONS,
   makeClient,
   gatewayClientFactory,
@@ -27,6 +29,9 @@ const {
   ownS3Key,
   poolerRegion,
   exchangeResourceToken,
+  postExchange,
+  randomRef,
+  tamper,
   loginWithToken,
   loginPooler,
   noJitTokenResult,
@@ -97,13 +102,6 @@ async function describeEndUser(req) {
     dbWhoami(userClient),
   ]);
   return result;
-}
-
-// Changes the first signature character; the last one carries base64 padding bits, so changing it
-// can decode to the same signature.
-function tamper(token) {
-  const i = token.lastIndexOf('.') + 1;
-  return token.slice(0, i) + (token[i] === 'A' ? 'B' : 'A') + token.slice(i + 1);
 }
 
 // Runs probe with its own client and records the gateway version of the answer when the client has one.
@@ -190,7 +188,7 @@ async function runDiagnostics(req) {
   const isOidcPath = server.info.auth_path === 'vercel_oidc_marketplace';
   // Auth admin and Edge Functions with verify_jwt on need the exchanged token, so exchange before the probes.
   const exchange = await exchangeResourceToken(resourceToken);
-  const [v1, v2, jitApi, jitApiDefaultRole, jitLogin, jitLoginSession, jitLoginNoJit, readOnlyLogin, prismaProbe, apiProbes, directLogin, endUser] = await Promise.all([
+  const [v1, v2, jitApi, jitApiDefaultRole, jitLogin, jitLoginSession, jitLoginNoJit, readOnlyLogin, prismaProbe, apiProbes, directLogin, endUser, negative] = await Promise.all([
     gatewayProbes(server, makeClient, skipped, 'v1', exchange.token),
     gatewayProbes(server, gatewayClientFactory('v2'), skipped, 'v2', exchange.token),
     jitToken ? requestJitAccess(jitToken) : noJitToken,
@@ -208,15 +206,31 @@ async function runDiagnostics(req) {
       resourceToken,
       exchangedToken: exchange.token,
       s3Key: ownS3Key(),
+      s3KeyIssue: ownS3KeyIssue(),
       region: poolerRegion(process.env.POSTGRES_POOLER_HOST),
     }),
     jitToken && directHost ? loginDirect(jitToken, directHost) : noJitToken,
     describeEndUser(req),
+    runNegativeProbes({
+      baseUrl: SUPABASE_URL,
+      ref: SUPABASE_URL_INFO.project_ref,
+      mgmt: SUPABASE_URL_INFO.management_api,
+      apikey: server.ctx?.apikey,
+      oidcToken: server.ctx?.oidcToken,
+      resourceToken,
+      jitToken,
+      readOnlyToken: readOnly.token,
+      exchangedToken: exchange.token,
+      login: (token, role) => loginPooler(token, '--jit=true', undefined, undefined, undefined, { role }),
+      exchange: (params, forRef) => postExchange(params, forRef),
+      tamper,
+      randomRef,
+    }),
   ]);
 
   const timestamp = new Date().toISOString();
   const networking = () => {
-    const requests = collectRequests({ exchange, v1, v2, api: apiProbes });
+    const requests = collectRequests({ exchange, v1, v2, api: apiProbes, negative });
     return { requests, report: networkingReport({ ref: SUPABASE_URL_INFO.project_ref, timestamp, requests }) };
   };
   const data = {
@@ -254,6 +268,7 @@ async function runDiagnostics(req) {
     networking: networking(),
     db_read_only: { resource_token: readOnly.info, login: readOnlyLogin },
     token_exchange: exchange.info,
+    negative,
     end_user: endUser,
   };
   const checks = await runChecks(data, { ...server.ctx, exchangedToken: exchange.token }, { exclude: ['cross_tenant'] });

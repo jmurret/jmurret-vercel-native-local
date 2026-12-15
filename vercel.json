@@ -1,5 +1,6 @@
 {
   "functions": {
-    "api/soak.js": { "maxDuration": 1800 }
+    "api/soak.js": { "maxDuration": 1800 },
+    "api/negative-burst.js": { "maxDuration": 300 }
   }
 }

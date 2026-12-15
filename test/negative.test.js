@@ -1,0 +1,190 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { runNegativeProbes } = require('../negative-probes');
+const { oidcData, check, REF } = require('./helpers');
+
+const jwt = (payload) => `${Buffer.from('{"alg":"RS256","kid":"k"}').toString('base64url')}.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
+const RES = jwt({ role: 'service_role', sub: REF });
+const JIT = jwt({ role: 'postgres', sub: REF });
+const RO = jwt({ role: 'supabase_read_only_user', sub: REF });
+const OIDC = jwt({ iss: 'https://oidc.vercel.com' });
+const EXCH = jwt({ iss: 'supabase', role: 'service_role' });
+const CTX = { resourceToken: RES };
+const AUTH_FAILED = { error: 'password authentication failed for user "postgres"', code: '28P01' };
+
+const ex = (status, error_code, extra = {}) => ({ status, error_code, error_description: null, description_length: 0, has_access_token: false, ms: 5, ...extra });
+const http = (status, extra = {}) => ({ status, gateway_version: 'v1', ms: 5, ...extra });
+
+function good() {
+  return {
+    pooler: { default_role: AUTH_FAILED, read_only_as_postgres: AUTH_FAILED, tampered: AUTH_FAILED },
+    tampered: { storage: http(401), realtime: http(401), exchange: ex(400, 'invalid_grant') },
+    postgres_role_apis: { rest: http(401), storage: http(400), realtime: http(401) },
+    mgmt_outside_jit: { resource: http(403), exchanged: http(403) },
+    exchange: {
+      bad_grant_type: ex(400, 'unsupported_grant_type'),
+      bad_subject_token_type: ex(400, 'unsupported_token_type'),
+      bad_requested_token_type: ex(400, 'invalid_request'),
+      audience_mismatch: ex(400, 'invalid_target'),
+      subject_jit: ex(400, 'invalid_grant'),
+      subject_read_only: ex(400, 'invalid_grant'),
+      subject_oidc: ex(400, 'invalid_grant'),
+      subject_exchanged: ex(400, 'invalid_grant'),
+      unknown_ref: ex(404, null),
+    },
+  };
+}
+
+const data = (negative = good(), extra = {}) =>
+  oidcData({
+    negative,
+    token_exchange: { status: 200 },
+    jit: { postgres_login: { current_user: 'postgres' } },
+    db_read_only: { login: { current_user: 'supabase_read_only_user' } },
+    ...extra,
+  });
+const run = (id, negative, extra) => check(id, { data: data(negative, extra), ctx: CTX });
+const patch = (path, value) => {
+  const n = good();
+  const keys = path.split('.');
+  const last = keys.pop();
+  keys.reduce((o, k) => o[k], n)[last] = value;
+  return n;
+};
+
+const IDS = {
+  neg_pooler_default_role: 'N-01', neg_pooler_read_only_as_postgres: 'N-03', neg_tampered_refused: 'N-08',
+  neg_postgres_role_on_apis: 'N-09', neg_mgmt_api_outside_jit: 'N-10', exchange_bad_params: 'X-02',
+  exchange_audience_mismatch: 'X-03', exchange_non_service_role_subject: 'X-04', exchange_untrusted_issuer: 'X-05',
+  exchange_unknown_ref: 'X-07',
+};
+
+for (const [id, row] of Object.entries(IDS)) {
+  test(`${row} ${id} passes when every request is refused and serves its row`, async () => {
+    const r = await run(id);
+    assert.equal(r.status, 'pass', r.detail);
+    assert.deepEqual(r.matrix, [row]);
+  });
+  test(`${row} ${id} skips without the negative probes`, async () => {
+    const r = await check(id, { data: oidcData(), ctx: CTX });
+    assert.equal(r.status, 'skip');
+  });
+}
+
+test('N-01 a login that succeeds with the default-role token fails; other errors are inconclusive', async () => {
+  const ok = await run('neg_pooler_default_role', patch('pooler.default_role', { current_user: 'postgres' }));
+  assert.equal(ok.status, 'fail');
+  assert.match(ok.detail, /regression/);
+  const timeout = await run('neg_pooler_default_role', patch('pooler.default_role', { error: 'timeout expired' }));
+  assert.equal(timeout.status, 'warn');
+});
+
+test('N-01 a refusal proves nothing when the control login did not run as postgres', async () => {
+  const r = await run('neg_pooler_default_role', undefined, { jit: { postgres_login: { error: AUTH_FAILED.error, code: '28P01' } } });
+  assert.equal(r.status, 'warn');
+  assert.match(r.detail, /proves nothing/);
+});
+
+test('N-03 needs the read-only control login', async () => {
+  const r = await run('neg_pooler_read_only_as_postgres', undefined, { db_read_only: { login: { error: 'x' } } });
+  assert.equal(r.status, 'warn');
+});
+
+test('N-08 fails when any surface accepts a tampered token', async () => {
+  for (const path of ['tampered.storage', 'tampered.realtime']) {
+    assert.equal((await run('neg_tampered_refused', patch(path, http(200)))).status, 'fail', path);
+  }
+  assert.equal((await run('neg_tampered_refused', patch('tampered.exchange', ex(200, null, { has_access_token: true })))).status, 'fail');
+  const wrong = await run('neg_tampered_refused', patch('tampered.exchange', ex(400, 'invalid_request')));
+  assert.equal(wrong.status, 'fail');
+  assert.match(wrong.detail, /expected invalid_grant/);
+});
+
+test('N-09 REST must be 401 or 403; a 5xx is inconclusive; a skipped JIT token skips', async () => {
+  assert.equal((await run('neg_postgres_role_on_apis', patch('postgres_role_apis.rest', http(200)))).status, 'fail');
+  assert.equal((await run('neg_postgres_role_on_apis', patch('postgres_role_apis.storage', http(502)))).status, 'warn');
+  assert.equal((await run('neg_postgres_role_on_apis', patch('postgres_role_apis.rest', http(404)))).status, 'warn');
+  assert.equal((await run('neg_postgres_role_on_apis', patch('postgres_role_apis', { skipped: 'no JIT resource token' }))).status, 'skip');
+});
+
+test('N-10 needs 403 from both tokens: 401 warns, 2xx fails', async () => {
+  assert.equal((await run('neg_mgmt_api_outside_jit', patch('mgmt_outside_jit.exchanged', http(401)))).status, 'warn');
+  assert.equal((await run('neg_mgmt_api_outside_jit', patch('mgmt_outside_jit.resource', http(200)))).status, 'fail');
+});
+
+test('X-02 fails on a stack frame, a long description or the wrong error; warns when the control exchange is not 200', async () => {
+  const frame = await run('exchange_bad_params', patch('exchange.bad_grant_type', ex(400, 'unsupported_grant_type', { error_description: 'TypeError at Object.run (/app/src/oauth.js:42:10)' })));
+  assert.equal(frame.status, 'fail');
+  assert.match(frame.detail, /internal detail/);
+  const long = await run('exchange_bad_params', patch('exchange.bad_grant_type', ex(400, 'unsupported_grant_type', { description_length: 900 })));
+  assert.equal(long.status, 'fail');
+  const wrong = await run('exchange_bad_params', patch('exchange.bad_subject_token_type', ex(400, 'invalid_grant')));
+  assert.equal(wrong.status, 'fail');
+  const flagOff = await run('exchange_bad_params', undefined, { token_exchange: { status: 404, error: 'Unsupported grant_type' } });
+  assert.equal(flagOff.status, 'warn');
+});
+
+test('X-03 to X-05 fail when a token is issued', async () => {
+  const issued = ex(200, null, { has_access_token: true });
+  assert.equal((await run('exchange_audience_mismatch', patch('exchange.audience_mismatch', issued))).status, 'fail');
+  assert.equal((await run('exchange_non_service_role_subject', patch('exchange.subject_jit', issued))).status, 'fail');
+  assert.equal((await run('exchange_untrusted_issuer', patch('exchange.subject_oidc', issued))).status, 'fail');
+});
+
+test('X-04 accepts any 4xx; a rate limit is inconclusive', async () => {
+  assert.equal((await run('exchange_non_service_role_subject', patch('exchange.subject_jit', ex(403, 'access_denied')))).status, 'pass');
+  assert.equal((await run('exchange_non_service_role_subject', patch('exchange.subject_jit', ex(400, 'temporarily_unavailable')))).status, 'warn');
+});
+
+test('X-07 needs 404', async () => {
+  assert.equal((await run('exchange_unknown_ref', patch('exchange.unknown_ref', ex(400, 'invalid_request')))).status, 'fail');
+  assert.equal((await run('exchange_unknown_ref', patch('exchange.unknown_ref', ex(200, null, { has_access_token: true })))).status, 'fail');
+});
+
+// ---- runNegativeProbes ----
+function probes(overrides = {}) {
+  const seen = { fetch: [], exchange: [], login: [] };
+  const fetchImpl = async (url, init) => {
+    seen.fetch.push({ url, auth: init?.headers?.Authorization ?? null });
+    const status = url.includes('/api-keys') ? 403 : 401;
+    return new Response(JSON.stringify({ message: `bad token ${init?.headers?.Authorization ?? ''}` }), { status });
+  };
+  return {
+    seen,
+    run: () => runNegativeProbes({
+      baseUrl: `https://${REF}.supabase.co`, ref: REF, mgmt: 'https://api.supabase.com', apikey: 'pub',
+      oidcToken: OIDC, resourceToken: RES, jitToken: JIT, readOnlyToken: RO, exchangedToken: EXCH,
+      fetchImpl,
+      login: async (token, role) => { seen.login.push({ token, role }); return { endpoint: 'h:6543', ...AUTH_FAILED, error: `${AUTH_FAILED.error} ${token}` }; },
+      exchange: async (params, ref) => { seen.exchange.push({ params, ref }); return ex(400, 'invalid_grant', { error: `bad ${params.subject_token}` }); },
+      tamper: (t) => `${t}x`,
+      randomRef: () => 'zyxwvutsrqponmlkjihg',
+      ...overrides,
+    }),
+  };
+}
+
+test('runNegativeProbes sends every probe and never returns a token', async () => {
+  const p = probes();
+  const out = await p.run();
+  const text = JSON.stringify(out);
+  for (const token of [RES, JIT, RO, OIDC, EXCH, `${RES}x`, `${JIT}x`]) assert.ok(!text.includes(token), 'a token is in the output');
+  assert.equal(p.seen.login.length, 3);
+  assert.ok(p.seen.login.every((l) => l.role === 'postgres'));
+  assert.equal(p.seen.exchange.length, 10);
+  assert.equal(p.seen.exchange.find((e) => e.ref === 'zyxwvutsrqponmlkjihg').params.subject_token, RES);
+  assert.ok(p.seen.fetch.some((f) => f.url.endsWith(`/v1/projects/${REF}/api-keys`) && f.auth === `Bearer ${EXCH}`));
+  assert.deepEqual(Object.keys(out), ['pooler', 'tampered', 'postgres_role_apis', 'mgmt_outside_jit', 'exchange']);
+  assert.equal(out.postgres_role_apis.rest.status, 401);
+});
+
+test('runNegativeProbes skips the probes whose token was not minted', async () => {
+  const p = probes();
+  const out = await runNegativeProbes({ ...{}, baseUrl: 'https://x', ref: REF, mgmt: 'https://m', apikey: 'k', resourceToken: RES,
+    fetchImpl: async () => new Response('{}', { status: 401 }), login: async () => AUTH_FAILED, exchange: async () => ex(400, 'invalid_grant'),
+    tamper: (t) => `${t}x`, randomRef: () => 'abc' });
+  assert.deepEqual(out.pooler.tampered, { skipped: 'no JIT resource token' });
+  assert.deepEqual(out.exchange.subject_oidc, { skipped: 'no Vercel OIDC token' });
+  assert.deepEqual((await runNegativeProbes({ resourceToken: null })), { skipped: 'no resource token' });
+  assert.equal(p.seen.exchange.length, 0);
+});

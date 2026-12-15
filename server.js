@@ -3,6 +3,7 @@ const diagnostics = require('./api/diagnostics');
 const crossTenant = require('./api/cross-tenant');
 const crossTenantS3 = require('./api/cross-tenant-s3');
 const soak = require('./api/soak');
+const negativeBurst = require('./api/negative-burst');
 const dashboardHtml = require('./dashboard');
 
 const server = http.createServer(async (req, res) => {
@@ -18,6 +19,8 @@ const server = http.createServer(async (req, res) => {
     await crossTenantS3(req, res);
   } else if (path === '/api/soak') {
     await soak(req, res);
+  } else if (path === '/api/negative-burst') {
+    await negativeBurst(req, res);
   } else {
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Not found' }));

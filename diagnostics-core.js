@@ -1,6 +1,7 @@
 const { createClient } = require('@supabase/supabase-js');
 const { getVercelOidcToken } = require('@vercel/functions/oidc');
 const { Client } = require('pg');
+const { randomBytes } = require('node:crypto');
 const { runChecks } = require('./checks');
 const { poolerLoginParams, POOLER_SESSION_PORT } = require('./pooler');
 const { runCrossTenant, runCrossTenantS3, isLegacyAnonKey, poolerRegion } = require('./cross-tenant');
@@ -301,6 +302,67 @@ async function exchangeResourceToken(subjectToken, ref = SUPABASE_URL_INFO.proje
   }
 }
 
+// One raw exchange request. `params` overrides the defaults (grant_type, subject_token_type), so a negative probe
+// can send a wrong or missing value (undefined drops a field). Returns the status and the OAuth error only: never a
+// token, and the subject token is removed from any error text. Never throws.
+async function postExchange(params, ref = SUPABASE_URL_INFO.project_ref, { fetchImpl = (...a) => fetch(...a), mgmt = SUPABASE_URL_INFO.management_api } = {}) {
+  if (!mgmt || !ref) return { skipped: 'Supabase URL is not a <ref>.supabase.co host' };
+  const started = Date.now();
+  const merged = { grant_type: TOKEN_EXCHANGE_GRANT, subject_token_type: JWT_TOKEN_TYPE, ...params };
+  const body = new URLSearchParams(Object.entries(merged).filter(([, v]) => v !== undefined));
+  const secrets = [merged.subject_token].filter(Boolean);
+  const scrub = (text) => secrets.reduce((out, secret) => out.split(secret).join('<redacted>'), String(text));
+  try {
+    const res = await fetchImpl(`${mgmt}/v1/projects/${encodeURIComponent(ref)}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+      body,
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {}
+    const description = parsed?.error_description ?? parsed?.message ?? (parsed ? '' : text);
+    return {
+      status: res.status,
+      error_code: typeof parsed?.error === 'string' ? parsed.error : null,
+      error_description: description ? scrub(description).slice(0, 500) : null,
+      description_length: String(description ?? '').length,
+      request_id: res.headers.get('x-request-id') ?? res.headers.get('sb-request-id') ?? null,
+      has_access_token: Boolean(parsed?.access_token),
+      ms: Date.now() - started,
+    };
+  } catch (err) {
+    return { status: null, error: scrub(err.message).slice(0, 200), ms: Date.now() - started };
+  }
+}
+
+// Changes the first signature character; the last one carries base64 padding bits, so changing it
+// can decode to the same signature.
+function tamper(token) {
+  const i = token.lastIndexOf('.') + 1;
+  return token.slice(0, i) + (token[i] === 'A' ? 'B' : 'A') + token.slice(i + 1);
+}
+
+// 20 random lowercase letters: a well-formed project ref that is not this project's.
+function randomRef() {
+  const own = SUPABASE_URL_INFO.project_ref;
+  for (;;) {
+    const ref = Array.from(randomBytes(20), (b) => String.fromCharCode(97 + (b % 26))).join('');
+    if (ref !== own) return ref;
+  }
+}
+
+// The same token with a random `kid` in its header. The payload and signature are unchanged.
+function randomKidToken(token) {
+  const [header, ...rest] = token.split('.');
+  const parsed = JSON.parse(Buffer.from(header, 'base64url').toString('utf8'));
+  parsed.kid = randomBytes(12).toString('hex');
+  return [Buffer.from(JSON.stringify(parsed)).toString('base64url'), ...rest].join('.');
+}
+
 async function requestJitAccess(token, ref = SUPABASE_URL_INFO.project_ref) {
   const { management_api: mgmt } = SUPABASE_URL_INFO;
   if (!mgmt || !ref) return { skipped: 'Supabase URL is not a <ref>.supabase.co host' };
@@ -393,6 +455,7 @@ function runCrossTenantProbes(req, server, jit) {
     ownUrl: SUPABASE_URL,
     ownKey: server.ctx?.apikey,
     token: server.ctx?.resourceToken,
+    exchange: (ref) => postExchange({ subject_token: server.ctx.resourceToken }, ref),
     jit: jitToken
       ? {
           token: jitToken,
@@ -427,6 +490,21 @@ const S3_KEY_ENV_VARS = ['SUPABASE_ANON_KEY', 'NEXT_PUBLIC_SUPABASE_ANON_KEY'];
 function ownS3Key() {
   const ref = SUPABASE_URL_INFO.project_ref ?? undefined;
   return S3_KEY_ENV_VARS.map((name) => process.env[name]).find((value) => isLegacyAnonKey(value, ref));
+}
+
+// Explains why ownS3Key() found nothing, or null when a usable key exists. Never includes key values.
+function ownS3KeyIssue() {
+  if (ownS3Key()) return null;
+  const ref = SUPABASE_URL_INFO.project_ref ?? undefined;
+  const set = S3_KEY_ENV_VARS.filter((name) => process.env[name]);
+  if (!set.length) return null;
+  const why = set.map((name) => {
+    const payload = decodeJwt(process.env[name]);
+    if (!payload) return `${name} is not a JWT (a publishable or secret key does not work)`;
+    if (payload.role !== 'anon') return `${name} has role "${payload.role}", not "anon"`;
+    return `${name} is for project "${payload.ref}", not "${ref}"`;
+  });
+  return `${why.join('; ')}. The S3 protocol signs requests with the legacy anon key of this project.`;
 }
 
 // Runs the Storage S3 probes with the target regions from ?regions=<ref>:<region>,...
@@ -471,6 +549,7 @@ module.exports = {
   SUPABASE_URL_INFO,
   KEY_ENV_VARS,
   ANON_KEY_ENV_VARS,
+  ownS3KeyIssue,
   CLIENT_OPTIONS,
   makeClient,
   gatewayClientFactory,
@@ -489,6 +568,10 @@ module.exports = {
   ownS3Key,
   poolerRegion,
   exchangeResourceToken,
+  postExchange,
+  tamper,
+  randomRef,
+  randomKidToken,
   loginWithToken,
   loginPooler,
   noJitTokenResult,

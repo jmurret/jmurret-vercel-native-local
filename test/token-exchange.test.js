@@ -75,3 +75,51 @@ test('SUPABASE_MANAGEMENT_API_URL overrides the host-derived management API', ()
   const none = run({ SUPABASE_URL: 'https://abcdefghijklmnopqrst.supabase.red' });
   assert.equal(none.management_api, 'https://api.supabase.green');
 });
+
+// ---- postExchange: raw negative requests ----
+const { postExchange, tamper, randomRef, randomKidToken } = require('../diagnostics-core');
+
+test('postExchange sends the overrides, drops undefined fields, and keeps no token or body', async () => {
+  const issued = new Response(JSON.stringify({ error: 'invalid_request', error_description: 'bad subject-jwt here' }), { status: 400 });
+  const { result, calls } = await withFetch(issued, () => postExchange({ subject_token: 'subject-jwt', subject_token_type: undefined, grant_type: 'bogus', audience: 'zzz' }));
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(String(calls[0].init.body))), { grant_type: 'bogus', subject_token: 'subject-jwt', audience: 'zzz' });
+  assert.equal(result.status, 400);
+  assert.equal(result.error_code, 'invalid_request');
+  assert.equal(result.has_access_token, false);
+  assert.ok(!JSON.stringify(result).includes('subject-jwt'));
+});
+
+test('postExchange marks a response that holds an access_token without keeping it', async () => {
+  const { result } = await withFetch(new Response(JSON.stringify({ access_token: 'secret-access' }), { status: 200 }), () => postExchange({ subject_token: 's' }));
+  assert.equal(result.has_access_token, true);
+  assert.ok(!JSON.stringify(result).includes('secret-access'));
+});
+
+test('postExchange sends the ref in the path and returns an error for a network failure', async () => {
+  const real = global.fetch;
+  let url;
+  global.fetch = async (u) => { url = u; throw new Error('boom subject-jwt'); };
+  try {
+    const r = await postExchange({ subject_token: 'subject-jwt' }, 'zyxwvutsrqponmlkjihg');
+    assert.match(url, /\/v1\/projects\/zyxwvutsrqponmlkjihg\/oauth\/token$/);
+    assert.equal(r.status, null);
+    assert.ok(!r.error.includes('subject-jwt'));
+  } finally {
+    global.fetch = real;
+  }
+});
+
+test('randomRef is 20 lowercase letters and never the own ref; randomKidToken changes only the kid; tamper changes the signature', () => {
+  for (let i = 0; i < 50; i++) {
+    const ref = randomRef();
+    assert.match(ref, /^[a-z]{20}$/);
+    assert.notEqual(ref, 'abcdefghijklmnopqrst');
+  }
+  const token = jwt({ a: 1 });
+  const [h, p, s] = randomKidToken(token).split('.');
+  assert.notEqual(JSON.parse(Buffer.from(h, 'base64url')).kid, 'k');
+  assert.equal(JSON.parse(Buffer.from(h, 'base64url')).alg, 'RS256');
+  assert.deepEqual([p, s], token.split('.').slice(1));
+  assert.notEqual(tamper(token), token);
+  assert.equal(tamper(token).split('.').slice(0, 2).join('.'), token.split('.').slice(0, 2).join('.'));
+});

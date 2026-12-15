@@ -76,3 +76,45 @@ test('without the soak the checks skip with the instruction to start it', async 
   assert.equal(r.status, 'skip');
   assert.match(r.detail, /start the 30-minute soak/);
 });
+
+// ---- N-07: the expired tokens ----
+const refusedEverywhere = {
+  pooler: { error: 'password authentication failed', code: '28P01' },
+  apis: { rest: { status: 401 }, storage: { status: 401 }, realtime: { status: 401 } },
+  exchange: { status: 400, error_code: 'invalid_grant' },
+};
+
+test('N-07 the expired-token probes run after the loop with the first tokens, only once they expired', async () => {
+  const h = harness();
+  const seen = [];
+  const soak = await run({ ...h, expiredProbes: async (tokens) => { seen.push(tokens); return refusedEverywhere; } }, 30 * 60_000);
+  assert.equal(seen.length, 1);
+  assert.equal(expOf(seen[0].jitToken), soak.first_token_exp);
+  assert.ok(expOf(seen[0].subjectToken) * 1000 < h.clock.now(), 'the subject token had expired');
+  const r = await check('soak_expired_token_refused', { data: { soak }, ctx: {} });
+  assert.equal(r.status, 'pass', r.detail);
+  assert.deepEqual(r.matrix, ['N-07']);
+});
+
+test('N-07 a short run does not probe, and the check skips', async () => {
+  let called = 0;
+  const soak = await run({ ...harness(), expiredProbes: async () => { called += 1; return refusedEverywhere; } }, 2 * 60_000);
+  assert.equal(called, 0);
+  assert.equal(soak.expired, null);
+  const r = await check('soak_expired_token_refused', { data: { soak }, ctx: {} });
+  assert.equal(r.status, 'skip');
+  assert.match(r.detail, /before the first tokens expired/);
+});
+
+test('N-07 fails when an expired token is accepted', async () => {
+  const accepted = { ...refusedEverywhere, exchange: { status: 200, has_access_token: true } };
+  const r = await check('soak_expired_token_refused', { data: { soak: { logins: [], expired: accepted } }, ctx: {} });
+  assert.equal(r.status, 'fail');
+  assert.match(r.detail, /regression: exchange accepted an expired token/);
+  const login = await check('soak_expired_token_refused', { data: { soak: { logins: [], expired: { ...refusedEverywhere, pooler: { current_user: 'postgres' } } } }, ctx: {} });
+  assert.equal(login.status, 'fail');
+});
+
+test('N-07 without the soak the check skips', async () => {
+  assert.equal((await check('soak_expired_token_refused', { ctx: {} })).status, 'skip');
+});

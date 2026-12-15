@@ -62,6 +62,8 @@ module.exports = `<!DOCTYPE html>
     <span class="meta" id="meta"></span>
     <button type="button" id="soak">Run 30-min soak</button>
     <span class="meta" id="soak-progress"></span>
+    <button type="button" id="burst">Run burst (X-08, X-09)</button>
+    <span class="meta" id="burst-progress"></span>
   </header>
   <main id="checks"><p class="meta">Loading…</p></main>
   <details>
@@ -84,6 +86,7 @@ module.exports = `<!DOCTYPE html>
     let diagnosticsResults = null;
     let crossTenantResults = [CROSS_TENANT_PLACEHOLDER];
     let soakResults = null;
+    let burstResults = null;
     let networking = null;
     let s3Results = [S3_PLACEHOLDER];
     const raw = { diagnostics: null, cross_tenant: null, cross_tenant_s3: null };
@@ -117,6 +120,7 @@ module.exports = `<!DOCTYPE html>
     }
 
     const SOAK_NOTE = 'Not run: start the 30-minute soak.';
+    const BURST_NOTE = 'Not run: press "Run burst". It rate-limits the exchange of this project for about a minute.';
 
     // One entry per row of the test matrix, in catalog order, from the results of every endpoint.
     function matrixRows() {
@@ -127,7 +131,7 @@ module.exports = `<!DOCTYPE html>
         const detail = worst && worst.detail
           ? worst.detail
           : !checks.length && status !== 'pending'
-            ? row.manual ? 'Manual: ask Networking for the v1/v2 dry-run diffs for our test project refs, with the requests listed below.' : row.soak ? SOAK_NOTE : 'No check has run for this row.'
+            ? row.manual ? 'Manual: ask Networking for the v1/v2 dry-run diffs for our test project refs, with the requests listed below.' : row.soak ? SOAK_NOTE : row.burst ? BURST_NOTE : 'No check has run for this row.'
             : null;
         return { ...row, status, checks, detail };
       });
@@ -279,8 +283,8 @@ module.exports = `<!DOCTYPE html>
     }
 
     function update() {
-      const diagnostics = (diagnosticsResults || []).filter((r) => !(soakResults && r.group === 'soak'));
-      results = [...diagnostics, ...crossTenantGroup(), ...(soakResults || [])];
+      const diagnostics = (diagnosticsResults || []).filter((r) => !(soakResults && r.group === 'soak') && !(burstResults && r.group === 'burst'));
+      results = [...diagnostics, ...crossTenantGroup(), ...(soakResults || []), ...(burstResults || [])];
       renderSummary();
       render();
     }
@@ -342,28 +346,27 @@ module.exports = `<!DOCTYPE html>
       if (late !== early) loadS3(late);
     }
 
-    // /api/soak streams one JSON object per line: progress lines, then the result (or an error).
-    async function runSoak() {
-      const button = document.getElementById('soak');
-      const progress = document.getElementById('soak-progress');
+    // /api/soak and /api/negative-burst stream one JSON object per line: progress lines, then the result (or an error).
+    // onProgress(line) -> text for the progress span; onResult(line) stores the results.
+    async function streamRun({ url, buttonId, progressId, label, onProgress, onResult }) {
+      const button = document.getElementById(buttonId);
+      const progress = document.getElementById(progressId);
       button.disabled = true;
-      let logins = 0;
-      progress.textContent = 'Soak running…';
+      progress.textContent = label + ' running…';
       const handle = (line) => {
-        if (line.type === 'progress' && line.login) {
-          logins += 1;
-          progress.textContent = 'Soak: ' + logins + ' logins, last at ' + line.login.at_s + ' s' + (line.login.ok ? '' : ' (failed)');
+        if (line.type === 'progress') {
+          const text = onProgress(line);
+          if (text) progress.textContent = text;
         } else if (line.type === 'result') {
-          raw.soak = line.data;
-          soakResults = line.checks.results;
-          progress.textContent = 'Soak finished.';
+          onResult(line);
+          progress.textContent = label + ' finished.';
           update();
         } else if (line.type === 'error') {
           throw new Error(line.error);
         }
       };
       try {
-        const res = await fetch('/api/soak', { cache: 'no-store' });
+        const res = await fetch(url, { cache: 'no-store' });
         if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -378,13 +381,38 @@ module.exports = `<!DOCTYPE html>
         }
         if (buffer.trim()) handle(JSON.parse(buffer));
       } catch (err) {
-        progress.textContent = 'Soak failed: ' + err.message;
+        progress.textContent = label + ' failed: ' + err.message;
       } finally {
         button.disabled = false;
       }
     }
 
+    function runSoak() {
+      let logins = 0;
+      return streamRun({
+        url: '/api/soak', buttonId: 'soak', progressId: 'soak-progress', label: 'Soak',
+        onProgress: (line) => {
+          if (line.expired) return 'Soak: probing the expired tokens…';
+          if (!line.login) return null;
+          logins += 1;
+          return 'Soak: ' + logins + ' logins, last at ' + line.login.at_s + ' s' + (line.login.ok ? '' : ' (failed)');
+        },
+        onResult: (line) => { raw.soak = line.data; soakResults = line.checks.results; },
+      });
+    }
+
+    function runBurst() {
+      return streamRun({
+        url: '/api/negative-burst', buttonId: 'burst', progressId: 'burst-progress', label: 'Burst',
+        onProgress: (line) => line.phase === 'waiting'
+          ? 'Burst: waiting ' + line.seconds + ' s for the rate-limit window…'
+          : 'Burst: ' + line.phase + ' (' + line.calls + ' calls' + (line.limited_at ? ', limited at ' + line.limited_at : '') + ')',
+        onResult: (line) => { raw.burst = line.data; burstResults = line.checks.results; },
+      });
+    }
+
     document.getElementById('soak').addEventListener('click', runSoak);
+    document.getElementById('burst').addEventListener('click', runBurst);
 
     function load() {
       loadDiagnostics();

@@ -145,6 +145,8 @@ function buildContext(data, ctx, env, nowMs) {
     crossTenantS3: data.cross_tenant_s3 ?? null,
     gatewayV2: data.gateway_v2 ?? null,
     exchange: data.token_exchange ?? null,
+    negative: data.negative ?? null,
+    burst: data.burst ?? null,
   };
 }
 
@@ -186,6 +188,7 @@ function crossTenantServiceCheck(service) {
   return {
     id: `cross_tenant_${service.id}`,
     group: 'cross_tenant',
+    matrix: ['N-05'],
     description: `${service.label} on other tenants rejects this tenant's default-role resource token${onGateways} (${service.request ?? `${service.method} ${service.path}`})`,
     run: (c) => {
       const ct = service.regional ? c.crossTenantS3 : c.crossTenant;
@@ -221,6 +224,7 @@ function crossTenantJitCheck(probe) {
   return {
     id: `cross_tenant_${probe.id}`,
     group: 'cross_tenant',
+    matrix: ['N-05'],
     description: probe.description,
     run: (c) => {
       const s = needCrossTenantTargets(c);
@@ -630,6 +634,267 @@ const API_CHECKS = [
   },
 ];
 
+// ---- Negative checks (N-xx, X-xx): every request must be refused. ----
+// A verdict is one of: rejected, accepted (a regression), wrong (refused with the wrong error), inconclusive, skipped.
+const is2xx = (status) => status >= 200 && status < 300;
+const INTERNAL_DETAIL = /\bat\s+\S+\s*\(|\w+\.(?:js|ts|go|rs|py):\d+|node_modules|\/(?:usr|app|var|home|src)\/|\b(?:select|insert|update|delete)\b.+\b(?:from|into|set)\b|ECONN|ENOTFOUND|ETIMEDOUT|stack trace|traceback|panic:|goroutine/i;
+const MAX_DESCRIPTION_CHARS = 300;
+const leaksDetail = (r) => (r.description_length ?? 0) > MAX_DESCRIPTION_CHARS || INTERNAL_DETAIL.test(r.error_description ?? '');
+const verdict = (result, reason) => ({ result, ...(reason && { reason }) });
+
+// statuses: a list of statuses, or 'any' for any 3xx or 4xx.
+function httpVerdict(r, statuses) {
+  if (!r) return verdict('skipped', 'not run');
+  if (r.skipped) return verdict('skipped', r.skipped);
+  if (r.status === null || r.status === undefined) return verdict('inconclusive', `no answer${r.error ? `: ${r.error}` : ''}`);
+  if (is2xx(r.status)) return verdict('accepted');
+  if (r.status >= 500) return verdict('inconclusive', `HTTP ${r.status}`);
+  const ok = statuses === 'any' ? r.status >= 300 : statuses.includes(r.status);
+  return ok ? verdict('rejected') : verdict('inconclusive', `HTTP ${r.status}, expected ${statuses === 'any' ? 'a 3xx or 4xx' : statuses.join(' or ')}`);
+}
+
+function loginVerdict(r) {
+  if (!r) return verdict('skipped', 'not run');
+  if (r.skipped) return verdict('skipped', r.skipped);
+  if (r.current_user) return verdict('accepted');
+  return isAuthFailure(r) ? verdict('rejected') : verdict('inconclusive', r.error ?? 'no answer');
+}
+
+// `status` pins the HTTP status (X-07: 404). `codes` lists the accepted OAuth error codes (empty: any 4xx).
+function exchangeVerdict(r, { codes = [], status } = {}) {
+  if (!r) return verdict('skipped', 'not run');
+  if (r.skipped) return verdict('skipped', r.skipped);
+  if (r.status === null || r.status === undefined) return verdict('inconclusive', `no answer${r.error ? `: ${r.error}` : ''}`);
+  if (is2xx(r.status) || r.has_access_token) return verdict('accepted');
+  if (r.error_code === 'temporarily_unavailable' || r.status === 429 || r.status >= 500) return verdict('inconclusive', `rate limited or server error (HTTP ${r.status})`);
+  if (status !== undefined) return r.status === status ? verdict('rejected') : verdict('wrong', `HTTP ${r.status}, expected ${status}`);
+  if (r.status < 400) return verdict('wrong', `HTTP ${r.status}, expected a 4xx`);
+  if (codes.length && !codes.includes(r.error_code)) return verdict('wrong', `error ${r.error_code ?? 'none'}, expected ${codes.join(' or ')}`);
+  return verdict('rejected');
+}
+
+const shown = (r) => {
+  if (!r || r.skipped) return r ?? null;
+  const { status, error_code: errorCode, code, error, error_description: description, current_user: currentUser } = r;
+  return { ...(status !== undefined && { status }), ...(errorCode && { error_code: errorCode }), ...(code && { code }), ...(currentUser && { current_user: currentUser }), ...((error ?? description) && { error: error ?? description }) };
+};
+
+// items: [{ label, v (a verdict), r (the result) }]. control: { ok, reason } or null. A refusal proves nothing when the control failed.
+function refusalResult(expected, items, control, what = 'accepted the token') {
+  const ran = items.filter((i) => i.v.result !== 'skipped');
+  if (!ran.length) return skip(items.find((i) => i.v.reason)?.v.reason ?? 'Not run.');
+  const actual = Object.fromEntries(ran.map((i) => [i.label, shown(i.r)]));
+  const accepted = ran.filter((i) => i.v.result === 'accepted');
+  if (accepted.length) return fail(expected, actual, accepted.map((i) => `regression: ${i.label} ${what}`).join('; '));
+  const wrong = ran.filter((i) => i.v.result === 'wrong');
+  if (wrong.length) return fail(expected, actual, wrong.map((i) => `${i.label}: ${i.v.reason}`).join('; '));
+  if (control && !control.ok) return warn(expected, actual, `Inconclusive: ${control.reason}. A refusal proves nothing.`);
+  const inconclusive = ran.filter((i) => i.v.result === 'inconclusive');
+  if (inconclusive.length) return warn(expected, actual, `Inconclusive: ${inconclusive.map((i) => `${i.label}: ${i.v.reason}`).join('; ')}`);
+  return pass(expected, actual);
+}
+
+const needNegative = (c) => {
+  const s = needResource(c);
+  if (s) return s;
+  if (!c.negative) return skip('The negative probes were not run.');
+  return c.negative.skipped ? skip(c.negative.skipped) : null;
+};
+const exchangeControl = (c) =>
+  c.exchange?.status === 200 && !c.exchange.error
+    ? { ok: true }
+    : { ok: false, reason: `the control exchange (token_exchange_ok) did not return 200 (${c.exchange?.status ?? c.exchange?.error ?? 'not run'})` };
+const loginControl = (c) =>
+  c.jit?.postgres_login?.current_user === JIT_ROLE
+    ? { ok: true }
+    : { ok: false, reason: `the control login (jit_postgres_login) did not run as ${JIT_ROLE}` };
+const EXCHANGE_NEGATIVE_NOTE = 'The control is the exchange of token_exchange_ok: when it does not return 200, a refusal proves nothing.';
+
+const NEGATIVE_CHECKS = [
+  {
+    id: 'neg_pooler_default_role',
+    group: 'negative',
+    matrix: ['N-01'],
+    description: `Pooler login as ${JIT_ROLE}.<ref> with the default-role (service_role) resource token and --jit=true is refused`,
+    run: (c) => {
+      const s = needNegative(c);
+      if (s) return s;
+      const r = c.negative.pooler?.default_role;
+      return refusalResult('authentication error (28P01)', [{ label: 'pooler login', v: loginVerdict(r), r }], loginControl(c), `logged in as ${r?.current_user} with a service_role token`);
+    },
+  },
+  {
+    id: 'neg_pooler_read_only_as_postgres',
+    group: 'negative',
+    matrix: ['N-03'],
+    description: `Pooler login as ${JIT_ROLE}.<ref> with a token minted for ${READ_ONLY_ROLE} is refused: the Postgres user must match the role claim (CTRL-2127)`,
+    run: (c) => {
+      const s = needNegative(c);
+      if (s) return s;
+      const r = c.negative.pooler?.read_only_as_postgres;
+      const ro = c.dbReadOnly?.login?.current_user === READ_ONLY_ROLE;
+      const control = ro ? loginControl(c) : { ok: false, reason: `the control login as ${READ_ONLY_ROLE} (db_read_only_role) did not succeed` };
+      return refusalResult('authentication error (28P01)', [{ label: 'pooler login', v: loginVerdict(r), r }], control, `logged in as ${r?.current_user} with a ${READ_ONLY_ROLE} token`);
+    },
+  },
+  {
+    id: 'neg_tampered_refused',
+    group: 'negative',
+    matrix: ['N-08'],
+    description: 'A token with a tampered signature is refused on Postgres, Storage, Realtime and the exchange (invalid_grant)',
+    run: (c) => {
+      const s = needNegative(c);
+      if (s) return s;
+      const n = c.negative;
+      return refusalResult('refused on every surface', [
+        { label: 'pooler login', v: loginVerdict(n.pooler?.tampered), r: n.pooler?.tampered },
+        { label: 'Storage', v: httpVerdict(n.tampered?.storage, 'any'), r: n.tampered?.storage },
+        { label: 'Realtime', v: httpVerdict(n.tampered?.realtime, 'any'), r: n.tampered?.realtime },
+        { label: 'exchange', v: exchangeVerdict(n.tampered?.exchange, { codes: ['invalid_grant'] }), r: n.tampered?.exchange },
+      ], null, 'accepted a tampered token');
+    },
+  },
+  {
+    id: 'neg_postgres_role_on_apis',
+    group: 'negative',
+    matrix: ['N-09'],
+    description: `The Data API, Storage and Realtime refuse a token whose role is ${JIT_ROLE}: they accept only service_role`,
+    run: (c) => {
+      const s = needNegative(c);
+      if (s) return s;
+      const a = c.negative.postgres_role_apis;
+      if (!a) return skip('The JIT token was not minted.');
+      if (a.skipped) return skip(a.skipped);
+      return refusalResult('REST 401 or 403; Storage and Realtime 3xx or 4xx', [
+        { label: 'REST', v: httpVerdict(a.rest, [401, 403]), r: a.rest },
+        { label: 'Storage', v: httpVerdict(a.storage, 'any'), r: a.storage },
+        { label: 'Realtime', v: httpVerdict(a.realtime, 'any'), r: a.realtime },
+      ], null, `accepted a ${JIT_ROLE} token`);
+    },
+  },
+  {
+    id: 'neg_mgmt_api_outside_jit',
+    group: 'negative',
+    matrix: ['N-10'],
+    description: 'A Management API call outside JIT (GET /v1/projects/<ref>/api-keys) returns 403 for the resource token and for the exchanged token',
+    run: (c) => {
+      const s = needNegative(c);
+      if (s) return s;
+      const m = c.negative.mgmt_outside_jit ?? {};
+      return refusalResult('HTTP 403 for both', [
+        { label: 'resource token', v: httpVerdict(m.resource, [403]), r: m.resource },
+        { label: 'exchanged token', v: httpVerdict(m.exchanged, [403]), r: m.exchanged },
+      ], null, 'was allowed to call the Management API');
+    },
+  },
+];
+
+const needExchangeNegative = (c) => {
+  const s = needNegative(c);
+  if (s) return s;
+  return c.exchange?.skipped ? skip(c.exchange.skipped) : null;
+};
+
+const EXCHANGE_NEGATIVE_CHECKS = [
+  {
+    id: 'exchange_bad_params',
+    group: 'token_exchange',
+    matrix: ['X-02'],
+    description: 'A wrong grant_type, subject_token_type or requested_token_type is a 4xx with unsupported_grant_type, unsupported_token_type or invalid_request; error_description has no internal detail',
+    run: (c) => {
+      const s = needExchangeNegative(c);
+      if (s) return s;
+      const x = c.negative.exchange;
+      const parts = [
+        { label: 'grant_type', r: x.bad_grant_type, codes: ['unsupported_grant_type'] },
+        { label: 'subject_token_type', r: x.bad_subject_token_type, codes: ['unsupported_token_type'] },
+        { label: 'requested_token_type', r: x.bad_requested_token_type, codes: ['invalid_request'] },
+      ];
+      const items = parts.map(({ label, r, codes }) => {
+        const v = exchangeVerdict(r, { codes });
+        return { label, r, v: v.result === 'rejected' && leaksDetail(r) ? verdict('wrong', 'error_description has internal detail or is longer than 300 characters') : v };
+      });
+      return refusalResult('4xx with the matching OAuth error and no internal detail', items, exchangeControl(c), 'was accepted');
+    },
+  },
+  {
+    id: 'exchange_audience_mismatch',
+    group: 'token_exchange',
+    matrix: ['X-03'],
+    description: 'An exchange whose audience differs from the project ref in the path returns invalid_target',
+    run: (c) => {
+      const s = needExchangeNegative(c);
+      if (s) return s;
+      const r = c.negative.exchange.audience_mismatch;
+      return refusalResult('invalid_target', [{ label: 'exchange', r, v: exchangeVerdict(r, { codes: ['invalid_target'] }) }], exchangeControl(c), 'was accepted');
+    },
+  },
+  {
+    id: 'exchange_non_service_role_subject',
+    group: 'token_exchange',
+    matrix: ['X-04'],
+    description: `A subject token whose role is not service_role (${JIT_ROLE}, ${READ_ONLY_ROLE}) is refused and no token is issued`,
+    run: (c) => {
+      const s = needExchangeNegative(c);
+      if (s) return s;
+      const x = c.negative.exchange;
+      return refusalResult('4xx, no access_token', [
+        { label: `${JIT_ROLE} subject`, r: x.subject_jit, v: exchangeVerdict(x.subject_jit) },
+        { label: `${READ_ONLY_ROLE} subject`, r: x.subject_read_only, v: exchangeVerdict(x.subject_read_only) },
+      ], exchangeControl(c), 'was exchanged for a token');
+    },
+  },
+  {
+    id: 'exchange_untrusted_issuer',
+    group: 'token_exchange',
+    matrix: ['X-05'],
+    description: 'A subject token from an issuer the exchange does not trust (the raw Vercel OIDC token, a Supabase-signed JWT) returns invalid_grant',
+    run: (c) => {
+      const s = needExchangeNegative(c);
+      if (s) return s;
+      const x = c.negative.exchange;
+      return refusalResult('invalid_grant', [
+        { label: 'Vercel OIDC subject', r: x.subject_oidc, v: exchangeVerdict(x.subject_oidc, { codes: ['invalid_grant'] }) },
+        { label: 'Supabase JWT subject', r: x.subject_exchanged, v: exchangeVerdict(x.subject_exchanged, { codes: ['invalid_grant'] }) },
+      ], exchangeControl(c), 'was exchanged for a token');
+    },
+  },
+  {
+    id: 'exchange_unknown_ref',
+    group: 'token_exchange',
+    matrix: ['X-07'],
+    description: 'An exchange for an unknown project ref in the path returns 404 before the handler runs',
+    run: (c) => {
+      const s = needExchangeNegative(c);
+      if (s) return s;
+      const r = c.negative.exchange.unknown_ref;
+      return refusalResult('HTTP 404', [{ label: 'exchange', r, v: exchangeVerdict(r, { status: 404 }) }], exchangeControl(c), 'was accepted');
+    },
+  },
+  {
+    id: 'cross_tenant_exchange',
+    group: 'cross_tenant',
+    matrix: ['N-05'],
+    description: "The token exchange of other tenants refuses this tenant's default-role resource token (POST /v1/projects/<target ref>/oauth/token) with invalid_target",
+    run: (c) => {
+      const s = needCrossTenantTargets(c);
+      if (s) return s;
+      const ct = c.crossTenant;
+      const withResult = ct.targets.filter((t) => t.exchange);
+      if (!withResult.length) return skip('The exchange probes were not run.');
+      const control = ct.own?.exchange_control;
+      const controlOk = control?.status === 200 && control.has_access_token;
+      const items = withResult.map((t) => {
+        const healthBad = t.health && !(t.health.status >= 200 && t.health.status < 300);
+        const v = exchangeVerdict(t.exchange, { codes: ['invalid_target'] });
+        return { label: t.ref, r: t.exchange, v: v.result === 'rejected' || v.result === 'wrong' ? (healthBad ? verdict('inconclusive', `the target ref or key is not valid in this environment (health ${t.health.status ?? t.health.error ?? 'no response'})`) : v) : v };
+      });
+      const reason = `the control exchange on this tenant did not return 200 (${control?.status ?? control?.error ?? control?.skipped ?? 'not run'})`;
+      return refusalResult('invalid_target from every target', items, controlOk ? { ok: true } : { ok: false, reason }, `accepted tenant ${ct.own?.ref}'s token`);
+    },
+  },
+];
+
 const SOAK_NOT_RUN = 'Not run: start the 30-minute soak (/api/soak).';
 const SOAK_TOLERANCE_S = 2;
 const SOAK_ABOUT_S = 30;
@@ -671,6 +936,88 @@ const SOAK_CHECKS = [
       if (x.expires_in > x.subject_remaining_s + SOAK_TOLERANCE_S) return fail(expected, actual, `The issued token outlives its source by ${x.expires_in - x.subject_remaining_s}s.`);
       if (x.expires_in < x.subject_remaining_s - SOAK_ABOUT_S) return fail(expected, actual, `expires_in is ${x.subject_remaining_s - x.expires_in}s shorter than the time left on the subject token.`);
       return pass(expected, actual);
+    },
+  },
+];
+
+const BURST_NOT_RUN = 'Not run: press "Run burst" (/api/negative-burst).';
+const KID_P95_FACTOR = 3;
+const KID_LATENCY_FLOOR_MS = 50;
+const JWKS_NOTE = 'The count of Vercel JWKS fetches is not visible from here: read it in the server logs.';
+const median = (values) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
+const p95 = (values) => [...values].sort((a, b) => a - b)[Math.max(0, Math.ceil(values.length * 0.95) - 1)];
+
+// The burst checks come from /api/negative-burst, not from the diagnostics run.
+const BURST_CHECKS = [
+  {
+    id: 'burst_exchange_rate_limit',
+    group: 'burst',
+    matrix: ['X-08'],
+    description: 'More than 60 exchanges a minute for one project return temporarily_unavailable; one address trying many project refs trips the per-address limit',
+    run: (c) => {
+      const b = c.burst;
+      if (!b) return skip(BURST_NOT_RUN);
+      if (b.skipped) return skip(b.skipped);
+      const expected = 'temporarily_unavailable for the project; the per-address limit trips for many refs';
+      const p = b.project_limit;
+      const i = b.ip_limit;
+      const actual = { project: { sent: p.sent, limit_at: p.limit_at, statuses: p.statuses, elapsed_ms: p.elapsed_ms }, ip: { sent: i.sent, limit_at: i.limit_at, statuses: i.statuses, elapsed_ms: i.elapsed_ms } };
+      if (p.first_status !== 200) return warn(expected, actual, `Inconclusive: the first exchange returned ${p.first_status ?? 'no answer'}, not 200 (a limit left by an earlier run?). Wait a minute and run again.`);
+      if (p.elapsed_ms >= 60_000) return warn(expected, actual, `Inconclusive: the ${p.sent} exchanges took ${Math.round(p.elapsed_ms / 1000)} s, more than the 60 s window.`);
+      if (p.limit_at === null) return fail(expected, actual, `${p.sent} exchanges in ${Math.round(p.elapsed_ms / 1000)} s for one project were not limited (the limit is 60 a minute).`);
+      if (i.limit_at === null) return warn(expected, actual, `The project limit tripped at request ${p.limit_at}. The per-address limit did not trip in ${i.sent} requests for random refs: an unknown ref may be answered (404) before the limiter.`);
+      return pass(expected, actual, `Project limit at request ${p.limit_at}; per-address limit at request ${i.limit_at} (random refs).`);
+    },
+  },
+  {
+    id: 'burst_unknown_kid',
+    group: 'burst',
+    matrix: ['X-09'],
+    description: 'A burst of exchanges with unknown kid values is refused with invalid_grant, with no 5xx and flat latency',
+    run: (c) => {
+      const b = c.burst;
+      if (!b) return skip(BURST_NOT_RUN);
+      if (b.skipped) return skip(b.skipped);
+      const calls = b.unknown_kid?.calls ?? [];
+      const expected = 'every call refused with invalid_grant, no 5xx, p95 latency within 3x of the first 5';
+      if (!calls.length) return skip('No unknown-kid exchanges ran.');
+      const statuses = calls.reduce((o, r) => ({ ...o, [r.status ?? 'none']: (o[r.status ?? 'none'] ?? 0) + 1 }), {});
+      const accepted = calls.filter((r) => is2xx(r.status));
+      const serverErrors = calls.filter((r) => r.status === null || r.status >= 500);
+      const wrong = calls.filter((r) => r.status >= 300 && r.status < 500 && r.error_code !== 'invalid_grant' && r.error_code !== 'temporarily_unavailable' && r.status !== 429);
+      const limited = calls.filter((r) => r.error_code === 'temporarily_unavailable' || r.status === 429);
+      const first = median(calls.slice(0, 5).map((r) => r.ms ?? 0));
+      const later = p95(calls.map((r) => r.ms ?? 0));
+      const actual = { calls: calls.length, statuses, first5_median_ms: first, p95_ms: later };
+      if (accepted.length) return fail(expected, actual, `regression: ${accepted.length} exchanges with an unknown kid were accepted`);
+      if (serverErrors.length) return fail(expected, actual, `${serverErrors.length} of ${calls.length} requests got a 5xx or no answer`);
+      if (wrong.length) return fail(expected, actual, `${wrong.length} answers were not invalid_grant (first: ${wrong[0].status} ${wrong[0].error_code ?? 'no error code'})`);
+      if (limited.length) return warn(expected, actual, `Inconclusive: ${limited.length} requests were rate limited. ${JWKS_NOTE}`);
+      if (later > Math.max(first, KID_LATENCY_FLOOR_MS) * KID_P95_FACTOR) return warn(expected, actual, `p95 latency (${later} ms) is more than ${KID_P95_FACTOR}x the first requests (${first} ms): a JWKS fetch for each kid? ${JWKS_NOTE}`);
+      return pass(expected, actual, JWKS_NOTE);
+    },
+  },
+];
+
+const SOAK_EXPIRED_CHECKS = [
+  {
+    id: 'soak_expired_token_refused',
+    group: 'soak',
+    matrix: ['N-07'],
+    description: 'After the soak, the first (expired) tokens are refused on Postgres, the Data API, Storage, Realtime and the exchange',
+    run: (c) => {
+      const soak = c.soak;
+      if (!soak) return skip(SOAK_NOT_RUN);
+      if (soak.skipped) return skip(soak.skipped);
+      const e = soak.expired;
+      if (!e) return skip('The run ended before the first tokens expired, so no expired token was tested. Run the full 30 minutes.');
+      return refusalResult('refused on every surface', [
+        { label: 'pooler login', r: e.pooler, v: loginVerdict(e.pooler) },
+        { label: 'REST', r: e.apis?.rest, v: httpVerdict(e.apis?.rest, [401, 403]) },
+        { label: 'Storage', r: e.apis?.storage, v: httpVerdict(e.apis?.storage, 'any') },
+        { label: 'Realtime', r: e.apis?.realtime, v: httpVerdict(e.apis?.realtime, 'any') },
+        { label: 'exchange', r: e.exchange, v: exchangeVerdict(e.exchange, { codes: ['invalid_grant'] }) },
+      ], null, 'accepted an expired token');
     },
   },
 ];
@@ -1161,6 +1508,7 @@ const CHECKS = [
   {
     id: 'db_tampered_rejected',
     group: 'database',
+    matrix: ['N-08'],
     gateway: ['tampered_token'],
     description: 'Control: Supabase rejects the resource token with a tampered signature (401 PGRST301)',
     run: (c) => {
@@ -1207,6 +1555,7 @@ const CHECKS = [
   {
     id: 'jit_default_role_rejected',
     group: 'jit',
+    matrix: ['N-01'],
     description: `Management API rejects JIT access (${JIT_ROLE}) for the default-role (service_role) resource token`,
     run: (c) => {
       const s = needResource(c);
@@ -1312,6 +1661,7 @@ const CHECKS = [
   {
     id: 'jit_postgres_login_no_jit',
     group: 'jit',
+    matrix: ['N-04'],
     description: `Postgres login through the pooler (POSTGRES_POOLER_HOST:6543) with the JIT token as the password and without the --jit=true option (CTRL-2151)`,
     run: (c) => {
       const s = needJitToken(c);
@@ -1364,9 +1714,13 @@ const CHECKS = [
     },
   },
   ...EXCHANGE_CHECKS,
+  ...EXCHANGE_NEGATIVE_CHECKS,
+  ...NEGATIVE_CHECKS,
   ...SERVICE_CHECKS,
   ...API_CHECKS,
   ...SOAK_CHECKS,
+  ...SOAK_EXPIRED_CHECKS,
+  ...BURST_CHECKS,
   ...CROSS_TENANT_SERVICES.map(crossTenantServiceCheck),
   ...JIT_PROBES.map(crossTenantJitCheck),
   {

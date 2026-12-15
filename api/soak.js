@@ -1,7 +1,8 @@
 const { runChecks } = require('../checks');
 const { runSoak } = require('../soak');
 const { poolerLoginParams } = require('../pooler');
-const { exchangeResourceToken, getIntegrationToken, resolveServerCredential, JIT_ROLE } = require('../diagnostics-core');
+const { exchangeResourceToken, postExchange, getIntegrationToken, resolveServerCredential, loginPooler, SUPABASE_URL, SUPABASE_URL_INFO, JIT_ROLE } = require('../diagnostics-core');
+const { callApis, keepLogin } = require('../negative-probes');
 
 const MAX_MINUTES = 30;
 
@@ -30,6 +31,16 @@ module.exports = async function handler(req, res) {
         poolParams,
         durationMs: minutes * 60_000,
         emit,
+        // N-07: the first tokens have expired by now. Every surface must refuse them.
+        expiredProbes: async ({ jitToken, subjectToken }) => {
+          const deps = { baseUrl: SUPABASE_URL, apikey: server.ctx?.apikey, fetchImpl: (...a) => fetch(...a) };
+          const [pooler, apis, exchange] = await Promise.all([
+            loginPooler(jitToken, '--jit=true', undefined, undefined, undefined, { role: JIT_ROLE }),
+            callApis(deps, subjectToken),
+            postExchange({ subject_token: subjectToken }, SUPABASE_URL_INFO.project_ref),
+          ]);
+          return { pooler: keepLogin(pooler, [jitToken]), apis, exchange: { ...exchange, ...(exchange.error && { error: String(exchange.error).split(subjectToken).join('<redacted>') }) } };
+        },
       });
     }
     const data = { soak };

@@ -204,3 +204,47 @@ test('the JIT checks are not part of gateway coverage', async () => {
   const r = await check('cross_tenant_gateway_coverage', { data });
   assert.deepEqual(Object.keys(r.actual[0]), ['target', 'v1', 'v2', 'missing']);
 });
+
+// ---- N-05: the exchange of other tenants ----
+function runExchange(exchange) {
+  return runCrossTenant({
+    spec: `${OTHER}=sb_publishable_other`,
+    ownUrl: OWN_URL,
+    ownKey: 'sb_publishable_own',
+    token: TOKEN,
+    exchange,
+    fetchImpl: stubFetch(200),
+    createClientImpl: fakeRealtime().createClientImpl,
+  }).then((ct) => oidcData({ cross_tenant: ct }));
+}
+const exchangeAnswer = (ref) => (ref === REF ? { status: 200, has_access_token: true } : { status: 400, error_code: 'invalid_target', error_description: 'audience mismatch' });
+
+test('N-05 cross_tenant_exchange passes on invalid_target with a working control and serves N-05', async () => {
+  const data = await runExchange(async (ref) => exchangeAnswer(ref));
+  assert.equal(data.cross_tenant.own.exchange_control.status, 200);
+  const r = await check('cross_tenant_exchange', { data });
+  assert.equal(r.status, 'pass', r.detail);
+  assert.deepEqual(r.matrix, ['N-05']);
+});
+
+test('N-05 cross_tenant_exchange fails when another tenant issues a token, and keeps no token', async () => {
+  const data = await runExchange(async (ref) => ({ status: 200, has_access_token: true, error: TOKEN }));
+  const r = await check('cross_tenant_exchange', { data });
+  assert.equal(r.status, 'fail');
+  assert.match(r.detail, /regression/);
+  assert.ok(!JSON.stringify(data).includes(TOKEN));
+});
+
+test('N-05 cross_tenant_exchange is inconclusive when the control exchange fails or the error is not invalid_target', async () => {
+  const noControl = await runExchange(async (ref) => (ref === REF ? { status: 404, error_code: null } : exchangeAnswer(ref)));
+  assert.equal((await check('cross_tenant_exchange', { data: noControl })).status, 'warn');
+  const other = await runExchange(async (ref) => (ref === REF ? exchangeAnswer(ref) : { status: 400, error_code: 'invalid_grant' }));
+  assert.equal((await check('cross_tenant_exchange', { data: other })).status, 'fail');
+});
+
+test('N-05 is served by every cross-tenant surface check', async () => {
+  const { results } = await require('../checks').runChecks(oidcData(), {}, { env: {} });
+  const ct = results.filter((r) => r.group === 'cross_tenant' && r.id !== 'cross_tenant_targets' && r.id !== 'cross_tenant_gateway_coverage');
+  assert.ok(ct.length >= 9);
+  for (const r of ct) assert.deepEqual(r.matrix, ['N-05'], r.id);
+});

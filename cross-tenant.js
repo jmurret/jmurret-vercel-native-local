@@ -373,6 +373,7 @@ async function runCrossTenant({
   ownKey,
   token,
   jit,
+  exchange,
   fetchImpl = (...args) => fetch(...args),
   createClientImpl = defaultCreateClient,
   realtimeTimeoutMs,
@@ -381,20 +382,28 @@ async function runCrossTenant({
   if (skipped) return skipped;
   const { own, targets, errors } = parseTargets(spec, ownUrl);
   const deps = { fetchImpl, createClientImpl, realtimeTimeoutMs };
-  const [control, ...probes] = await Promise.all([
+  // exchange(ref) is a token exchange of this tenant's token against <ref>'s project path. Only the status and the OAuth error are kept.
+  const exchangeProbe = async (ref) => {
+    if (!exchange) return null;
+    const { status = null, error_code: errorCode = null, error_description: description, has_access_token: hasToken = false, skipped, error } = await exchange(ref);
+    return skipped ? { skipped } : { status, error_code: errorCode, has_access_token: hasToken, ...((description ?? error) && { error: cut(description ?? error, [token]) }) };
+  };
+  const [control, ownExchange, ...probes] = await Promise.all([
     ownKey ? probeAll(deps, { ref: own.ref, url: own.url, key: ownKey, token }, LOCAL_SERVICES) : noKeyResults(LOCAL_SERVICES),
+    exchangeProbe(own.ref),
     ...targets.map(async (t) => {
-      const [targetProbes, health, jitResults] = await Promise.all([
+      const [targetProbes, health, jitResults, targetExchange] = await Promise.all([
         probeAll(deps, { ref: t.ref, url: t.url, key: t.key, token }, LOCAL_SERVICES),
         probeHealth(fetchImpl, t.url, t.key),
         jitProbes(jit, t.ref),
+        exchangeProbe(t.ref),
       ]);
-      return { probes: targetProbes, health, jitResults };
+      return { probes: targetProbes, health, jitResults, exchange: targetExchange };
     }),
   ]);
   return {
-    own: { ...own, control },
-    targets: targets.map((t, i) => ({ ref: t.ref, url: t.url, probes: probes[i].probes, health: probes[i].health, ...probes[i].jitResults })),
+    own: { ...own, control, ...(ownExchange && { exchange_control: ownExchange }) },
+    targets: targets.map((t, i) => ({ ref: t.ref, url: t.url, probes: probes[i].probes, health: probes[i].health, ...probes[i].jitResults, ...(probes[i].exchange && { exchange: probes[i].exchange }) })),
     errors,
   };
 }

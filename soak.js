@@ -2,6 +2,8 @@ const { Pool } = require('pg');
 
 const WINDOW_MIN_S = 240;
 const WINDOW_MAX_S = 360;
+// N-07: the expired-token probes run only when the first tokens expired at least this long ago.
+const EXPIRED_AFTER_S = 60;
 
 const expOf = (token) => {
   try {
@@ -19,9 +21,11 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 //   getToken(role) -> a resource token (role undefined = the default role, the exchange subject)
 //   exchange(subjectToken) -> { info: { status, expires_in, error } }
 //   poolParams -> host, port, user, database for the pooler
+//   expiredProbes({ jitToken, subjectToken }) (N-07) -> results of sending the first (expired) tokens to every surface.
+//     It runs after the loop, only when both first tokens expired more than EXPIRED_AFTER_S ago.
 async function runSoak({
   getToken, exchange, poolParams, durationMs = 30 * 60_000, intervalMs = 60_000, role = 'postgres',
-  now = Date.now, sleep = defaultSleep, emit = () => {}, createPool,
+  now = Date.now, sleep = defaultSleep, emit = () => {}, createPool, expiredProbes,
 }) {
   const make = createPool ?? ((password) => new Pool({
     ...poolParams, password, options: '--jit=true', ssl: { rejectUnauthorized: false },
@@ -30,6 +34,8 @@ async function runSoak({
   const startedAt = now();
   const firstToken = await getToken(role);
   const firstExp = expOf(firstToken);
+  const firstSubject = expiredProbes ? await getToken(undefined) : null;
+  const firstSubjectExp = firstSubject ? expOf(firstSubject) : null;
   let loginTokenExp = firstExp;
   const pool = make(async () => {
     const token = await getToken(role);
@@ -66,7 +72,13 @@ async function runSoak({
   } finally {
     await pool.end().catch(() => {});
   }
-  return { started_at: new Date(startedAt).toISOString(), duration_s: Math.round((now() - startedAt) / 1000), interval_s: intervalMs / 1000, first_token_exp: firstExp, logins, exchange: exchanged };
+  let expired = null;
+  const nowS = now() / 1000;
+  if (expiredProbes && firstExp !== null && firstSubjectExp !== null && nowS > Math.max(firstExp, firstSubjectExp) + EXPIRED_AFTER_S) {
+    expired = await expiredProbes({ jitToken: firstToken, subjectToken: firstSubject });
+    emit({ type: 'progress', expired: true });
+  }
+  return { started_at: new Date(startedAt).toISOString(), duration_s: Math.round((now() - startedAt) / 1000), interval_s: intervalMs / 1000, first_token_exp: firstExp, logins, exchange: exchanged, expired };
 }
 
-module.exports = { runSoak, expOf, WINDOW_MIN_S, WINDOW_MAX_S };
+module.exports = { runSoak, expOf, WINDOW_MIN_S, WINDOW_MAX_S, EXPIRED_AFTER_S };

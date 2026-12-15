@@ -63,7 +63,8 @@ async function storageRoundTrip(base, token) {
 const xmlField = (text, name) => new RegExp(`<${name}>([^<]*)</${name}>`).exec(text)?.[1];
 
 // API-03: S3 ListBuckets signed with SigV4: access key id = project ref, secret = legacy anon key, session token = token.
-async function s3ListBuckets({ baseUrl, ref, s3Key, token, region, fetchImpl = fetch, now, timeoutMs = 8000 }) {
+async function s3ListBuckets({ baseUrl, ref, s3Key, s3KeyIssue, token, region, fetchImpl = fetch, now, timeoutMs = 8000 }) {
+  if (!s3Key && s3KeyIssue) return { skipped: s3KeyIssue };
   if (!s3Key) return { skipped: 'SUPABASE_ANON_KEY (the legacy anon key) is not set; the S3 protocol signs requests with it.' };
   if (!region) return { skipped: 'The region is unknown: POSTGRES_POOLER_HOST does not name one.' };
   const started = Date.now();
@@ -132,13 +133,13 @@ async function realtimeChanges({ baseUrl, apikey, token, fetchImpl = fetch, crea
 }
 
 // Runs the four API probes on api-gateway v1.
-async function runApiProbes({ baseUrl, ref, apikey, resourceToken, exchangedToken, s3Key, region, fetchImpl, createClientImpl, now, realtimeTimeoutMs }) {
+async function runApiProbes({ baseUrl, ref, apikey, resourceToken, exchangedToken, s3Key, s3KeyIssue, region, fetchImpl, createClientImpl, now, realtimeTimeoutMs }) {
   if (!resourceToken || !apikey) return { skipped: 'no resource token or publishable key' };
   const base = { baseUrl, apikey, variant: 'v1', fetchImpl };
   const [restGraphql, storage, s3, realtime] = await Promise.all([
     restAndGraphql(base, resourceToken, exchangedToken),
     storageRoundTrip(base, resourceToken),
-    s3ListBuckets({ baseUrl, ref, s3Key, token: resourceToken, region, fetchImpl, now }),
+    s3ListBuckets({ baseUrl, ref, s3Key, s3KeyIssue, token: resourceToken, region, fetchImpl, now }),
     realtimeChanges({ baseUrl, apikey, token: resourceToken, fetchImpl, createClientImpl, timeoutMs: realtimeTimeoutMs }),
   ]);
   return { rest_graphql: restGraphql, storage_round_trip: storage, s3, realtime };

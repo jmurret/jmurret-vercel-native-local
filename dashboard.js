@@ -66,6 +66,11 @@ module.exports = `<!DOCTYPE html>
     <span class="meta" id="burst-progress"></span>
   </header>
   <main id="checks"><p class="meta">Loading…</p></main>
+  <details id="fingerprints" hidden>
+    <summary>Static secret fingerprints (R-02 baseline)</summary>
+    <p class="meta">Before rotating the secrets, set <code>ROTATION_BASELINE</code> to this JSON. After the rotation and a redeploy, R-02 compares it with the new fingerprints. They are short SHA-256 prefixes, not the secrets.</p>
+    <pre id="fingerprints-json"></pre>
+  </details>
   <details>
     <summary>Raw responses (<a href="/api/diagnostics">/api/diagnostics</a>, <a href="/api/cross-tenant">/api/cross-tenant</a>, <a href="/api/cross-tenant-s3">/api/cross-tenant-s3</a>)</summary>
     <pre id="raw"></pre>
@@ -293,10 +298,13 @@ module.exports = `<!DOCTYPE html>
       try {
         const { checks, data } = await fetchJson('/api/diagnostics', 'diagnostics');
         const env = data.environment || {};
-        document.getElementById('meta').textContent = [checks.spec, env.vercel_env, env.vercel_region, env.supabase_url_host, data.timestamp]
+        document.getElementById('meta').textContent = [checks.spec, env.vercel_env, env.vercel_target_env !== env.vercel_env ? env.vercel_target_env : null, env.git_branch, env.vercel_region, env.supabase_url_host, data.timestamp]
           .filter(Boolean).join(' · ');
         diagnosticsResults = checks.results;
         networking = data.networking || null;
+        const prints = data.static_fingerprints || {};
+        document.getElementById('fingerprints').hidden = !Object.keys(prints).length;
+        document.getElementById('fingerprints-json').textContent = JSON.stringify(prints);
         update();
       } catch (err) {
         document.getElementById('summary').replaceChildren();

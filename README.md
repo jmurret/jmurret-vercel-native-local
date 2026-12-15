@@ -24,7 +24,7 @@ For a project on a local platform stack (`mise fullstack`), run `pnpm run bootst
 
 ## Test matrix
 
-The dashboard leads with the **test matrix**: 33 rows (`DB-01`…`DB-05`, `API-01`…`API-04`, `TX-01`…`TX-07c`, and the negative rows `N-01`…`N-10` and `X-02`…`X-09`, defined in [`matrix.js`](./matrix.js)). Each row shows its id and a pass, warning, fail, skipped or manual pill, with the test and the expected result. A row passes only when every check that serves it passes; a skipped check makes the row skipped. Open a row to see its checks. The other checks are under "Supporting checks". Every check lists its rows in `matrix`, and `checks.matrix` in the JSON gives the rolled-up status of each row.
+The dashboard leads with the **test matrix**: 43 rows (`DB-01`…`DB-05`, `API-01`…`API-04`, `TX-01`…`TX-07c`, the negative rows `N-01`…`N-10` and `X-02`…`X-09`, and the branching, credential-mode and regression rows `B-01`…`B-04`, `M-01`, `M-02` and `R-01`…`R-04`, defined in [`matrix.js`](./matrix.js)). Each row shows its id and a pass, warning, fail, skipped or manual pill, with the test and the expected result. A row passes only when every check that serves it passes; a skipped check makes the row skipped. Open a row to see its checks. The other checks are under "Supporting checks". Every check lists its rows in `matrix`, and `checks.matrix` in the JSON gives the rolled-up status of each row.
 
 | Row | Check ids | Notes |
 |---|---|---|
@@ -61,12 +61,43 @@ The dashboard leads with the **test matrix**: 33 rows (`DB-01`…`DB-05`, `API-0
 | `X-07` | `exchange_unknown_ref` | A random ref in the path returns 404 (a deleted ref cannot be made here) |
 | `X-08` | `burst_exchange_rate_limit` | Only from [`/api/negative-burst`](#get-apinegative-burst) |
 | `X-09` | `burst_unknown_kid` | Only from [`/api/negative-burst`](#get-apinegative-burst). The count of Vercel JWKS fetches is not visible to the app: read it in the server logs |
+| `B-01` | `branch_claims_point_at_branch` | Preview deployments only (skipped elsewhere). The resource token `sub` (and `ref`, if present) is the project in `SUPABASE_URL`, not `BRANCH_PARENT_PROJECT_REF`; the `environment` claim is `preview`. The same check runs the checks of `DB-01`, `API-01` and `TX-01`, so Postgres, the Data API and the exchange must work against the branch. Warns without `BRANCH_PARENT_PROJECT_REF` |
+| `B-02` | `branch_no_static_secrets` | Preview deployments only. No secret key or Postgres password env vars. With `VERCEL_API_TOKEN` (and the system `VERCEL_PROJECT_ID`) it also lists the Vercel project env vars (names and targets, never values) and fails if a static secret is assigned to preview or to a custom environment (CTRL-2164). Warns without the token |
+| `B-03` | `branch_sibling_refused` | Needs `BRANCH_SIBLING_TARGET`. The sibling is probed with the [cross-tenant checks](#cross-tenant-checks) (every service on both gateways, the exchange, the Management API JIT route and the pooler). A preview deployment tests branch token → production; a production deployment tests production token → branch. Run it on both deployments for the two directions |
+| `B-04` | `custom_environment_rules` | Custom Vercel environments only (`VERCEL_TARGET_ENV` is not `production`, `preview` or `development`). The rules of `B-01` and `B-02`. The `environment` claim may be `preview` or the environment slug; anything else warns, because the claim of a custom environment is not documented |
+| `M-01` | `credential_mode_static` | Needs `EXPECTED_CREDENTIAL_TYPES=static` (or `none` for no `credentialTypes`). The full static set is synced (`SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`, `POSTGRES_URL`, `POSTGRES_PRISMA_URL`, `POSTGRES_URL_NON_POOLING`, `POSTGRES_PASSWORD`) and minting returns `409 resource_oidc_not_enabled` |
+| `M-02` | `credential_mode_static_and_oidc` | Needs `EXPECTED_CREDENTIAL_TYPES=static,oidc`. The static set is synced, a token is minted, and the checks of `DB-01` and `API-01` pass with the minted token while the checks of `R-01` pass with the static secrets. Expected to fail until the guidance honors `oidc` |
+| `R-01` | `static_postgres_url_login`, `static_service_role_rest` | Login with `POSTGRES_URL` (reads, and a write that is rolled back) and a REST read of `public.countries` with `SUPABASE_SERVICE_ROLE_KEY`. Skipped when the variables are unset or the declared mode has no `static` |
+| `R-02` | `static_rotation_changed` | Two steps: copy the fingerprints that the dashboard shows (`data.static_fingerprints`) into `ROTATION_BASELINE`, request the rotation, redeploy. The check passes when every baseline secret changed and the checks of `R-01` still pass. Skipped without a baseline |
+| `R-03` | `static_branch_env_consistent` | Preview or custom environment with static secrets. Every Supabase env var that embeds a project ref (URLs, Postgres URLs, `POSTGRES_USER`, `POSTGRES_HOST`, `ref` claim of the JWT keys) names the same project, and it is not `BRANCH_PARENT_PROJECT_REF` |
+| `R-04` | `jit_login_pat`, `jit_login_oauth` | The Management API JIT route and a pooler login with `--jit=true`, using the token in `JIT_PAT` (a personal access token) and in `JIT_OAUTH_TOKEN` (an OAuth or trusted-partner access token). Each is skipped without its token. Test-only: do not keep these tokens on a secretless production project |
 
-Not in the matrix, because one deployment cannot make them: `N-02` (a token with no role claim), `N-06` (a token of another Vercel installation), `N-11` (a removed team member), `X-01` (the exchange flag off), `X-06` (a token of another environment) and `X-10` (reading the exchange logs).
+Not in the matrix, because one deployment cannot make them: `R-05` (the time to create a warm Vercel-managed project, OIDC against static, CTRL-2406 and CTRL-2407), `N-02` (a token with no role claim), `N-06` (a token of another Vercel installation), `N-11` (a removed team member), `X-01` (the exchange flag off), `X-06` (a token of another environment) and `X-10` (reading the exchange logs).
 
 Each negative check passes only when the request is refused. A 2xx answer fails the check as a regression. A network error, a 5xx or a rate limit warns, because it proves nothing. The checks of the exchange also warn when the control exchange (`token_exchange_ok`) did not return 200, and the pooler checks warn when the control login (`jit_postgres_login`) did not succeed. The checks use no token in their output: results hold statuses, OAuth error codes and error texts cut to 200 characters. Every run of `/api/diagnostics` sends 10 more exchange requests (the limit is 60 a minute per project) and 3 pooler logins.
 
 `pnpm run bootstrap` applies `supabase/migrations/20261214000000_add-test-matrix-fixtures.sql` (sample countries, `public.realtime_probe`, the bucket) and deploys the three new Edge Functions.
+
+### Branching, credential-mode and regression rows
+
+These rows depend on how the deployment was provisioned, so each deployment declares what it is and the rows that do not apply are skipped. One deployment shows one case; the rows cover the others when you run them on each deployment.
+
+| Env var | Used by | Meaning |
+|---|---|---|
+| `EXPECTED_CREDENTIAL_TYPES` | `M-01`, `M-02`, `R-01` | What the resource was provisioned with: `oidc`, `static`, `static,oidc`, or `none` (no `credentialTypes`, which behaves like `static`). Unset: the deployment is treated as before (OIDC only), `M-01` and `M-02` are skipped. When it names `static`, `no_static_secret` and `auth_path` are skipped; when it has no `oidc`, `mint_ok` is skipped |
+| `BRANCH_PARENT_PROJECT_REF` | `B-01`, `B-04`, `R-03` | Project ref of the production (parent) Supabase project |
+| `BRANCH_SIBLING_TARGET` | `B-03` | One `<ref>=<publishable key>[:<legacy anon key>]` entry: the production project on a preview deployment, the branch on the production deployment. Same format as `CROSS_TENANT_TARGETS`. Run [`/api/cross-tenant`](#get-apicross-tenant) |
+| `VERCEL_API_TOKEN` | `B-02`, `B-04` | Optional. A Vercel token that can read the project env vars |
+| `ROTATION_BASELINE` | `R-02` | JSON of the secret fingerprints before the rotation |
+| `JIT_PAT`, `JIT_OAUTH_TOKEN` | `R-04` | Optional test tokens |
+
+Procedures:
+
+- `B-01`, `B-02`, `B-04`: open a pull request (or deploy to a custom environment) on the Vercel project and load `/` on that deployment. `VERCEL_ENV` and `VERCEL_TARGET_ENV` decide which rows run. The page header shows the environment and the git branch.
+- `B-03`: set `BRANCH_SIBLING_TARGET` on the preview deployment (the production project) and on the production deployment (the branch). Open the dashboard on each.
+- `M-01`, `M-02`: provision a resource with `credentialTypes: ["static"]` (and then without `credentialTypes`, and then `["static", "oidc"]`), set `EXPECTED_CREDENTIAL_TYPES` to match, and load the dashboard.
+- `R-02`: load the dashboard and copy "Static secret fingerprints" into `ROTATION_BASELINE`. Request the rotation in Vercel, redeploy, and load the dashboard again.
+- The fingerprints are the first 8 hex characters of the SHA-256 of each secret. They are shown in `data.static_fingerprints` of `/api/diagnostics`; keep the deployment behind Vercel Authentication.
 
 ### `GET /api/negative-burst`
 
@@ -201,6 +232,8 @@ or the runtime cannot run the check). `summary.status` is the worst of `fail`, `
 | `services` | `service_auth_admin_list_users` (`auth.admin.listUsers()` accepts the exchanged token), `service_edge_function` (an Edge Function with `verify_jwt` on accepts the exchanged token; warns if the function is not deployed), `service_edge_function_no_token` (control: the same function rejects a request with an invalid JWT with `401`), `service_storage_list` (`storage.listBuckets()` accepts the resource token), `gateway_accepts_extra_claims` (the token carries `act` and `environment` claims and the gateway accepted it). Each check runs on api-gateway v1 and v2. The PostgREST select is `db_table_access`. |
 | `negative` | `neg_pooler_default_role`, `neg_pooler_read_only_as_postgres`, `neg_tampered_refused`, `neg_postgres_role_on_apis`, `neg_mgmt_api_outside_jit` (see the `N-xx` rows of the test matrix) |
 | `jit` | `jit_token_role` (the token minted with `?role=postgres` has the role `postgres`), `jit_management_api` (Management API grants JIT access), `jit_default_role_rejected` (Management API rejects JIT access for the default-role token with `403 Token role does not match requested role`), `jit_postgres_login` (pooler login to `POSTGRES_POOLER_HOST:6543` as `postgres.<SUPABASE_PROJECT_REF>` with the JIT token and `--jit=true` runs as `postgres`), `jit_postgres_login_no_jit` (pooler login without `--jit=true`; this check warns until CTRL-2151 is done), `jit_direct_login` (direct login runs as `postgres`; uses the IPv4 address when the host has one, else IPv6; skipped when the host has only an IPv6 address and the runtime has no IPv6 route) |
+| `branching` | `branch_claims_point_at_branch` (B-01), `branch_no_static_secrets` (B-02), `branch_sibling_refused` (B-03, from `/api/cross-tenant`), `custom_environment_rules` (B-04). See [Branching, credential-mode and regression rows](#branching-credential-mode-and-regression-rows) |
+| `credential_mode` | `credential_mode_static` (M-01), `credential_mode_static_and_oidc` (M-02), `static_postgres_url_login`, `static_service_role_rest` (R-01), `static_rotation_changed` (R-02), `static_branch_env_consistent` (R-03). `jit_login_pat` and `jit_login_oauth` (R-04) are in the `jit` group |
 | `cross_tenant` | `cross_tenant_targets` (`CROSS_TENANT_TARGETS` entries are valid and are other tenants), `cross_tenant_rest`, `cross_tenant_auth_admin`, `cross_tenant_storage`, `cross_tenant_realtime`, `cross_tenant_storage_s3`, `cross_tenant_realtime_ws` (other tenants reject this tenant's resource token), `cross_tenant_mgmt_jit` (the Management API does not grant JIT access to another tenant for this tenant's JIT token), `cross_tenant_exchange` (the token exchange of another tenant refuses this tenant's resource token with `invalid_target`), `cross_tenant_pooler_login` (the pooler of another tenant does not accept a login as `postgres.<target ref>` with this tenant's JIT token and `--jit=true`), `cross_tenant_gateway_coverage` (for each target, the v1 requests reached api-gateway `v1` and the v2 requests reached api-gateway `v2`). See [Cross-tenant checks](#cross-tenant-checks). |
 
 ### api-gateway v1 and v2 in `/api/diagnostics`

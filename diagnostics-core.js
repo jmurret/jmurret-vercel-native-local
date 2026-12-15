@@ -4,7 +4,7 @@ const { Client } = require('pg');
 const { randomBytes } = require('node:crypto');
 const { runChecks } = require('./checks');
 const { poolerLoginParams, POOLER_SESSION_PORT } = require('./pooler');
-const { runCrossTenant, runCrossTenantS3, isLegacyAnonKey, poolerRegion } = require('./cross-tenant');
+const { runCrossTenant, runCrossTenantS3, isLegacyAnonKey, poolerRegion, withSibling } = require('./cross-tenant');
 const { parsePoolerHints, parseRegionHints } = require('./pooler-discovery');
 const { GATEWAY_HEADER, variantHeaders, normalizeGatewayVersion } = require('./gateway-variants');
 
@@ -448,10 +448,10 @@ async function readWrite(client) {
 
 const noJitTokenResult = (jit) => ({ skipped: jit.info.error ? `JIT token mint failed: ${jit.info.error}` : 'no JIT resource token' });
 
-function runCrossTenantProbes(req, server, jit) {
+function runCrossTenantProbes(req, server, jit, spec) {
   const jitToken = jit.token;
   return runCrossTenant({
-    spec: process.env.CROSS_TENANT_TARGETS,
+    spec,
     ownUrl: SUPABASE_URL,
     ownKey: server.ctx?.apikey,
     token: server.ctx?.resourceToken,
@@ -474,13 +474,17 @@ async function runCrossTenantDiagnostics(req) {
   const jit = await resolveJitCredential(server);
   const jitToken = jit.token;
   const noJitToken = noJitTokenResult(jit);
+  // The sibling of B-03 is probed with the other targets; the branch_sibling_refused check picks it out by ref.
+  const { spec, sibling } = SUPABASE_URL_INFO.valid
+    ? withSibling(process.env.CROSS_TENANT_TARGETS, process.env.BRANCH_SIBLING_TARGET, SUPABASE_URL)
+    : { spec: process.env.CROSS_TENANT_TARGETS, sibling: null };
   const [jitApi, jitLogin, crossTenant] = await Promise.all([
     jitToken ? requestJitAccess(jitToken) : noJitToken,
     jitToken ? loginPooler(jitToken, '--jit=true') : noJitToken,
-    runCrossTenantProbes(req, server, jit),
+    runCrossTenantProbes(req, server, jit, spec),
   ]);
-  const data = { cross_tenant: crossTenant, jit: { management_api: jitApi, postgres_login: jitLogin } };
-  const checks = await runChecks(data, server.ctx, { include: ['cross_tenant'], exclude: [S3_CHECK_ID] });
+  const data = { cross_tenant: crossTenant, branch_sibling: sibling, jit: { management_api: jitApi, postgres_login: jitLogin } };
+  const checks = await runChecks(data, server.ctx, { include: ['cross_tenant', 'branch_sibling_refused'], exclude: [S3_CHECK_ID] });
   return { data, checks };
 }
 

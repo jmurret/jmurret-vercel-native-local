@@ -4,6 +4,9 @@ const { runServiceProbes } = require('../service-probes');
 const { runPrismaProbe } = require('../prisma-probe');
 const { runApiProbes } = require('../api-probes');
 const { runNegativeProbes } = require('../negative-probes');
+const { runStaticProbes, runJitLoginProbes } = require('../static-probes');
+const { listProjectEnvVars } = require('../branching-probes');
+const { classifyEnvironment, parseCredentialMode, secretFingerprints } = require('../credential-mode');
 const { collectRequests, networkingReport } = require('../networking');
 const {
   JIT_ROLE,
@@ -188,7 +191,17 @@ async function runDiagnostics(req) {
   const isOidcPath = server.info.auth_path === 'vercel_oidc_marketplace';
   // Auth admin and Edge Functions with verify_jwt on need the exchanged token, so exchange before the probes.
   const exchange = await exchangeResourceToken(resourceToken);
-  const [v1, v2, jitApi, jitApiDefaultRole, jitLogin, jitLoginSession, jitLoginNoJit, readOnlyLogin, prismaProbe, apiProbes, directLogin, endUser, negative] = await Promise.all([
+  const envInfo = classifyEnvironment(process.env);
+  const [staticCredentials, jitLogins, vercelEnvVars, v1, v2, jitApi, jitApiDefaultRole, jitLogin, jitLoginSession, jitLoginNoJit, readOnlyLogin, prismaProbe, apiProbes, directLogin, endUser, negative] = await Promise.all([
+    runStaticProbes({ env: process.env, baseUrl: SUPABASE_URL, queries: readWrite }),
+    runJitLoginProbes({
+      pat: process.env.JIT_PAT,
+      oauth: process.env.JIT_OAUTH_TOKEN,
+      requestJit: (token) => requestJitAccess(token),
+      login: (token) => loginPooler(token, '--jit=true', undefined, undefined, undefined, { queries: readWrite }),
+    }),
+    // B-02 and B-04: only for preview and custom environments, and only with VERCEL_API_TOKEN.
+    ['preview', 'custom'].includes(envInfo.kind) ? listProjectEnvVars({ env: process.env }) : { skipped: 'not a preview or custom environment' },
     gatewayProbes(server, makeClient, skipped, 'v1', exchange.token),
     gatewayProbes(server, gatewayClientFactory('v2'), skipped, 'v2', exchange.token),
     jitToken ? requestJitAccess(jitToken) : noJitToken,
@@ -237,6 +250,10 @@ async function runDiagnostics(req) {
     timestamp,
     environment: {
       vercel_env: process.env.VERCEL_ENV ?? null,
+      vercel_target_env: envInfo.target_env,
+      environment_kind: envInfo.kind,
+      git_branch: envInfo.git_branch,
+      expected_credential_types: parseCredentialMode(process.env.EXPECTED_CREDENTIAL_TYPES).raw,
       vercel_region: process.env.VERCEL_REGION ?? null,
       supabase_url_host: SUPABASE_URL_INFO.host,
       supabase_url: SUPABASE_URL_INFO,
@@ -265,13 +282,18 @@ async function runDiagnostics(req) {
       direct_login: directLogin,
     },
     api_matrix: apiProbes,
+    static_credentials: staticCredentials,
+    // R-02: put this in ROTATION_BASELINE before rotating. Short SHA-256 prefixes, never the secrets.
+    static_fingerprints: secretFingerprints(process.env),
+    jit_logins: jitLogins,
+    branching: { vercel_env_vars: vercelEnvVars },
     networking: networking(),
     db_read_only: { resource_token: readOnly.info, login: readOnlyLogin },
     token_exchange: exchange.info,
     negative,
     end_user: endUser,
   };
-  const checks = await runChecks(data, { ...server.ctx, exchangedToken: exchange.token }, { exclude: ['cross_tenant'] });
+  const checks = await runChecks(data, { ...server.ctx, exchangedToken: exchange.token }, { exclude: ['cross_tenant', 'branch_sibling_refused'] });
   return { data, checks };
 }
 

@@ -34,6 +34,16 @@ const CATALOG = [
   { id: 'X-07', test: 'Exchange for an unknown project ref in the path', expected: '404 before the handler runs' },
   { id: 'X-08', test: 'More than 60 exchanges a minute for one project, then one IP trying many project refs', expected: 'temporarily_unavailable for the first; the per-IP limit trips for the second', burst: true },
   { id: 'X-09', test: 'A burst of exchanges with unknown kid values', expected: 'Every one refused with invalid_grant, no 5xx, latency stays flat. Check the Vercel JWKS fetch count in the server logs', burst: true },
+  { id: 'B-01', test: 'Open a pull request on a Vercel project using an OIDC-only resource', expected: "The preview token's claims point at the Supabase branch; Postgres, Data API and the exchange work against it" },
+  { id: 'B-02', test: 'Inspect env vars on the preview deployment', expected: 'No static secrets are synced to the branch or back to Vercel (CTRL-2164)' },
+  { id: 'B-03', test: 'Preview token against the production project, then production token against the branch', expected: 'Both refused (each deployment runs one direction)' },
+  { id: 'B-04', test: 'Deploy to a custom Vercel environment', expected: 'Gets the same rules as preview' },
+  { id: 'M-01', test: 'Provision with credentialTypes: ["static"], then with no credentialTypes', expected: 'Full secret set synced as today; Vercel token minting fails with 409 resource_oidc_not_enabled' },
+  { id: 'M-02', test: 'Provision with ["static", "oidc"]', expected: 'Accepts both credentials, with the full secret set synced; Vercel token minting succeeds, and DB-01 and API-01 pass with a static secret or a minted token. Our guidance currently ignores oidc here, so expect a fail until that changes' },
+  { id: 'R-01', test: 'Static resource connects with POSTGRES_URL and SUPABASE_SERVICE_ROLE_KEY', expected: 'Works as before' },
+  { id: 'R-02', test: 'Request a secrets rotation on a static resource', expected: 'Rotates as before (set ROTATION_BASELINE to the fingerprints from before the rotation)' },
+  { id: 'R-03', test: 'Preview branch on a static resource', expected: 'Branch env vars are synced as before, and the recent preview env-var fixes still hold' },
+  { id: 'R-04', test: 'PAT and OAuth or trusted-partner JIT logins', expected: 'Still succeed; they share the mgmt-api JIT route' },
 ];
 
 const IDS = CATALOG.map((row) => row.id);

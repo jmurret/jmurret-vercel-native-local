@@ -120,16 +120,16 @@ test('/api/diagnostics ignores the old cross_tenant query parameter', async () =
   assert.equal(spy.calls.length, 0);
 });
 
-test('/api/cross-tenant returns only the cross_tenant group', async () => {
+test('/api/cross-tenant returns only the cross_tenant group and the B-03 sibling check', async () => {
   const spy = spyRunCrossTenant();
   const res = await call(loadHandler('cross-tenant', spy), '/api/cross-tenant');
   assert.equal(res.status, 200);
   assert.equal(spy.calls.length, 1);
-  assert.deepEqual(Object.keys(res.body.data).sort(), ['cross_tenant', 'jit']);
+  assert.deepEqual(Object.keys(res.body.data).sort(), ['branch_sibling', 'cross_tenant', 'jit']);
   assert.deepEqual(Object.keys(res.body.data.jit).sort(), ['management_api', 'postgres_login']);
   assert.deepEqual(res.body.data.cross_tenant, { skipped: 'spy' });
   const { results, summary } = res.body.checks;
-  assert.ok(results.length > 0 && results.every(isCrossTenant));
+  assert.ok(results.length > 0 && results.every((r) => isCrossTenant(r) || r.id === 'branch_sibling_refused'));
   assert.ok(!results.some((r) => r.id === 'cross_tenant_storage_s3'));
   assert.equal(summary.passed + summary.warned + summary.failed + summary.skipped, results.length);
 });

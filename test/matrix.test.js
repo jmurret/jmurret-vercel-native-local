@@ -6,11 +6,12 @@ const { runChecks } = require('../checks');
 // Rows whose checks are not written yet.
 const NOT_YET_MAPPED = [];
 
-test('the catalog lists the 33 rows in the order given', () => {
+test('the catalog lists the 43 rows in the order given', () => {
   assert.deepEqual(IDS, [
     'DB-01', 'DB-02', 'DB-03', 'DB-04', 'DB-05', 'API-01', 'API-02', 'API-03', 'API-04',
     'TX-01', 'TX-02', 'TX-03', 'TX-04', 'TX-05', 'TX-06', 'TX-07a', 'TX-07b', 'TX-07c',
     'N-01', 'N-03', 'N-04', 'N-05', 'N-07', 'N-08', 'N-09', 'N-10', 'X-02', 'X-03', 'X-04', 'X-05', 'X-07', 'X-08', 'X-09',
+    'B-01', 'B-02', 'B-03', 'B-04', 'M-01', 'M-02', 'R-01', 'R-02', 'R-03', 'R-04',
   ]);
   for (const row of CATALOG) assert.ok(row.test && row.expected, row.id);
 });

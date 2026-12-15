@@ -4,7 +4,10 @@ const {
   SERVICES: CROSS_TENANT_SERVICES, JIT_PROBES, evaluateService, describeVariants, evaluateJitProbe, gatewayCoverage,
 } = require('./cross-tenant');
 const { FORWARD_HEADER, VARIANTS, notForwardedReason, isForwarded, worstStatus } = require('./gateway-variants');
-const { rollupMatrix } = require('./matrix');
+const { rollupMatrix, rowStatus } = require('./matrix');
+const {
+  STATIC_SECRET_SET, parseCredentialMode, classifyEnvironment, secretFingerprints, parseBaseline, compareRotation, envRefs,
+} = require('./credential-mode');
 
 // Expectations from "Vercel Marketplace OIDC" (Vercel OIDC secretless spec, Nov 18).
 const SPEC = 'Vercel Marketplace OIDC (spec updated Nov 18)';
@@ -127,6 +130,12 @@ function buildContext(data, ctx, env, nowMs) {
     nowMs,
     sc,
     isOidcPath,
+    mode: parseCredentialMode(env.EXPECTED_CREDENTIAL_TYPES),
+    envInfo: classifyEnvironment(env),
+    staticProbes: data.static_credentials ?? null,
+    jitLogins: data.jit_logins ?? null,
+    branching: data.branching ?? null,
+    branchSibling: data.branch_sibling ?? null,
     oidcHeader: sc.oidc?.jwt_header ?? null,
     oidc: oidcRaw ?? sc.oidc?.claims ?? null,
     minted: Boolean(ctx?.resourceToken),
@@ -1022,6 +1031,318 @@ const SOAK_EXPIRED_CHECKS = [
   },
 ];
 
+// ---- Branching (B-), credential mode (M-) and regression (R-) rows -------------------------------------------------
+
+// A check of these rows can combine other checks. part() is one finished result with a label, aggregate() is the worst
+// of the parts (fail, warn, skip, pass), and the detail names every part that did not pass.
+const part = (label, r) => ({ label, status: r.status, detail: r.detail ?? null });
+const aggregate = (expected, actual, parts, extra) => {
+  const notes = parts
+    .filter((p) => p.status !== 'pass')
+    .map((p) => `${p.label}: ${p.status}${p.detail ? ` (${p.detail})` : ''}`)
+    .join('; ');
+  return result(rowStatus(parts.map((p) => p.status)), expected, actual, [notes, extra].filter(Boolean).join(' ') || null);
+};
+const runById = async (id, c, deps) => part(id, await runOne(CHECKS.find((x) => x.id === id), c, deps));
+const runByIds = (ids, c, deps) => Promise.all(ids.map((id) => runById(id, c, deps)));
+
+const isPreviewLike = (c) => c.envInfo.kind === 'preview' || c.envInfo.kind === 'custom';
+const notKind = (c, kinds, row) =>
+  kinds.includes(c.envInfo.kind) ? null : skip(`${row} applies to ${kinds.join(' and ')} deployments; this one is ${c.envInfo.kind ?? 'not on Vercel'}.`);
+
+// Names of the env vars that hold a long-lived secret (names only).
+function staticSecretNames(env) {
+  const secret = [...new Set([
+    ...SECRET_ENV_VARS.filter((n) => env[n]),
+    ...Object.keys(env).filter((n) => isSecretValue(env[n])),
+  ])].sort();
+  return { secret, postgres: POSTGRES_SECRET_ENV_VARS.filter((n) => env[n]) };
+}
+
+// B-01 (preview) and B-04 (custom environment): the resource token belongs to the project the deployment talks to,
+// which is the Supabase branch, and not to its parent.
+function branchClaims(c) {
+  const urlRef = c.url?.project_ref;
+  if (!urlRef) return skip('SUPABASE_URL is not a <ref>.supabase.co host (custom domain?).');
+  const parent = c.env.BRANCH_PARENT_PROJECT_REF;
+  const claimRef = c.res.sub ?? null;
+  const expected = { token_ref: urlRef, parent_ref: parent ? `not ${parent}` : '(set BRANCH_PARENT_PROJECT_REF)', environment: c.envInfo.kind === 'preview' ? 'preview' : c.envInfo.target_env };
+  const actual = { token_ref: claimRef, supabase_url_ref: urlRef, environment: c.res.environment ?? null };
+  const problems = [];
+  if (claimRef !== urlRef) problems.push(`The token sub (${claimRef ?? 'missing'}) is not the project in SUPABASE_URL (${urlRef}).`);
+  if (c.res.ref !== undefined && c.res.ref !== urlRef) problems.push(`The token ref claim (${c.res.ref}) is not the project in SUPABASE_URL.`);
+  if (parent && (claimRef === parent || urlRef === parent)) problems.push(`The deployment talks to the parent project ${parent}, not a branch.`);
+  if (problems.length) return fail(expected, actual, problems.join(' '));
+  const env = c.res.environment;
+  if (!env) return warn(expected, actual, 'environment claim is absent (it can be removed via customClaims).');
+  const accepted = c.envInfo.kind === 'preview' ? ['preview'] : ['preview', c.envInfo.target_env];
+  if (!accepted.includes(env)) return warn(expected, actual, `environment claim is "${env}"; expected ${accepted.join(' or ')}.`);
+  if (!parent) return warn(expected, actual, 'Set BRANCH_PARENT_PROJECT_REF to the production project ref to prove the token is not the parent\'s.');
+  return pass(expected, actual);
+}
+
+// B-02 and B-04: no static secrets in the env of the deployment, and, when VERCEL_API_TOKEN is set, none assigned to
+// preview or a custom environment in the Vercel project.
+function branchNoStaticSecrets(c) {
+  if (c.mode.declared && c.mode.static) return skip(`The resource is declared ${c.mode.raw}, so static secrets are expected; see R-03 for the branch env vars.`);
+  const { secret, postgres } = staticSecretNames(c.env);
+  const found = [...secret, ...postgres];
+  const expected = 'no secret key or Postgres password env vars';
+  if (found.length) return fail(expected, found, `Static secrets reached this ${c.envInfo.kind} deployment: ${found.join(', ')}. An OIDC-only resource must not sync them (CTRL-2164).`);
+  const api = c.branching?.vercel_env_vars;
+  if (!api || api.skipped) return warn(expected, 'none in this deployment', `Not verified in the Vercel project: ${api?.skipped ?? 'the Vercel env var list was not read'}. Set VERCEL_API_TOKEN to list the project env vars.`);
+  if (api.error) return warn(expected, 'none in this deployment', `The Vercel env var list could not be read: ${api.error}`);
+  if (api.static_vars.length) {
+    return fail(expected, api.static_vars, `The Vercel project has static secrets for preview or a custom environment: ${api.static_vars.map((v) => `${v.key} (${v.target.join(', ') || 'custom environment'})`).join(', ')}.`);
+  }
+  return pass(expected, 'none in this deployment or in the Vercel project', `${api.total} env vars read.`);
+}
+
+const BRANCH_DOWNSTREAM = ['jit_postgres_login', 'api_rest_graphql_rows', 'token_exchange_ok'];
+
+// The claims and secret rules for a branch-like deployment, with Postgres, the Data API and the exchange running
+// against it. The downstream parts are the checks of DB-01, API-01 and TX-01.
+async function branchRules(c, deps, { downstream }) {
+  const s = needResource(c);
+  if (s) return s;
+  const claims = branchClaims(c);
+  const parts = [part('claims', claims), part('secrets', branchNoStaticSecrets(c))];
+  if (downstream) parts.push(...await runByIds(BRANCH_DOWNSTREAM, c, deps));
+  return aggregate('token points at the branch; Postgres, Data API and the exchange work; no static secrets', { claims: claims.actual ?? null }, parts);
+}
+
+const BRANCH_CHECKS = [
+  {
+    id: 'branch_claims_point_at_branch',
+    group: 'branching',
+    matrix: ['B-01'],
+    description: "On a preview deployment, the resource token's claims point at the Supabase branch in SUPABASE_URL (not the parent project), and Postgres, the Data API and the exchange work against it",
+    run: async (c, deps) => {
+      const s = notKind(c, ['preview'], 'B-01') || needResource(c);
+      if (s) return s;
+      const claims = branchClaims(c);
+      const parts = [part('claims', claims), ...await runByIds(BRANCH_DOWNSTREAM, c, deps)];
+      return aggregate('token ref = branch ref; Postgres, Data API and the exchange work', claims.actual ?? null, parts);
+    },
+  },
+  {
+    id: 'branch_no_static_secrets',
+    group: 'branching',
+    matrix: ['B-02'],
+    description: 'On a preview deployment, no static secrets are in the env vars, and none are synced to preview in the Vercel project (CTRL-2164)',
+    run: (c) => {
+      const s = notKind(c, ['preview'], 'B-02');
+      return s || branchNoStaticSecrets(c);
+    },
+  },
+  {
+    id: 'branch_sibling_refused',
+    group: 'branching',
+    matrix: ['B-03'],
+    description: "The sibling project (the parent from a preview deployment, the branch from production) refuses this deployment's resource token on every service and the exchange",
+    run: async (c, deps) => {
+      const sibling = c.branchSibling;
+      if (!sibling) return skip('Set BRANCH_SIBLING_TARGET (<ref>=<publishable key>) and run /api/cross-tenant.');
+      if (sibling.error) return fail('a valid BRANCH_SIBLING_TARGET entry', null, sibling.error);
+      const s = needCrossTenant(c);
+      if (s) return s;
+      const only = { ...c, crossTenant: { ...c.crossTenant, targets: c.crossTenant.targets.filter((t) => t.ref === sibling.ref) } };
+      if (!only.crossTenant.targets.length) return skip(`The sibling ${sibling.ref} is not among the probed targets.`);
+      const direction = c.envInfo.kind === 'production' ? 'production token → branch' : 'branch token → production';
+      const ids = CHECKS.filter((x) => x.group === 'cross_tenant' && x.id.startsWith('cross_tenant_') && !BRANCH_SIBLING_SKIP.includes(x.id)).map((x) => x.id);
+      const parts = await Promise.all(ids.map(async (id) => part(id.replace('cross_tenant_', ''), await runOne(CHECKS.find((x) => x.id === id), only, deps))));
+      // A probe that did not run (for example the JIT probes without a JIT token) is named, not counted.
+      const ran = parts.filter((p) => p.status !== 'skip');
+      if (!ran.length) return skip('None of the cross-tenant probes ran for the sibling.');
+      const notRun = parts.filter((p) => p.status === 'skip').map((p) => p.label);
+      return aggregate(`${direction}: refused everywhere`, { sibling: sibling.ref, direction }, ran, notRun.length ? `Not run: ${notRun.join(', ')}.` : undefined);
+    },
+  },
+  {
+    id: 'custom_environment_rules',
+    group: 'branching',
+    matrix: ['B-04'],
+    description: 'A custom Vercel environment (VERCEL_TARGET_ENV is not production, preview or development) gets the same rules as preview: token points at the branch, no static secrets',
+    run: async (c, deps) => {
+      const s = notKind(c, ['custom'], 'B-04');
+      return s || branchRules(c, deps, { downstream: true });
+    },
+  },
+];
+
+// The targets list, the gateway coverage and the regional S3 check are not evaluated per sibling.
+const BRANCH_SIBLING_SKIP = ['cross_tenant_targets', 'cross_tenant_gateway_coverage', 'cross_tenant_storage_s3'];
+
+const needMode = (c, row, accepts) => {
+  if (!c.mode.declared) return skip(`Set EXPECTED_CREDENTIAL_TYPES (${accepts}) to run ${row}.`);
+  if (!c.mode.valid) return fail(accepts, c.mode.raw, 'EXPECTED_CREDENTIAL_TYPES must be oidc, static, static,oidc or none.');
+  return null;
+};
+
+const missingStaticSet = (env) => STATIC_SECRET_SET.filter((n) => !env[n]);
+
+const MODE_CHECKS = [
+  {
+    id: 'credential_mode_static',
+    group: 'credential_mode',
+    matrix: ['M-01'],
+    description: 'A resource with credentialTypes ["static"] (or none) gets the full static secret set synced, and minting a Vercel token fails with 409 resource_oidc_not_enabled',
+    run: (c) => {
+      const s = needMode(c, 'M-01', 'static or none');
+      if (s) return s;
+      if (c.mode.oidc) return skip(`The resource is declared ${c.mode.raw}; M-01 applies to static or none, see M-02.`);
+      const expected = { secrets_synced: STATIC_SECRET_SET, mint: '409 resource_oidc_not_enabled' };
+      const missing = missingStaticSet(c.env);
+      const rt = c.sc.resource_token ?? {};
+      const code = parseMintErrorCode(rt.response_body);
+      const mint = c.minted ? 'minted' : rt.status ? `${rt.status} ${code ?? ''}`.trim() : (rt.error ?? 'not attempted');
+      const actual = { missing_secrets: missing, mint };
+      const problems = [];
+      if (missing.length) problems.push(`These secrets were not synced: ${missing.join(', ')}.`);
+      if (c.minted) problems.push('Vercel minted a token for a resource without oidc in credentialTypes.');
+      else if (!rt.status) return rt.error ? skip(`The mint was not attempted: ${rt.error}.`) : skip('No Vercel OIDC token, so minting was not attempted.');
+      else if (rt.status !== 409 || code !== 'resource_oidc_not_enabled') problems.push(`Minting returned ${rt.status}${code ? ` ${code}` : ''}, not 409 resource_oidc_not_enabled.`);
+      return problems.length ? fail(expected, actual, problems.join(' ')) : pass(expected, actual);
+    },
+  },
+  {
+    id: 'credential_mode_static_and_oidc',
+    group: 'credential_mode',
+    matrix: ['M-02'],
+    description: 'A resource with credentialTypes ["static", "oidc"] gets the full static secret set and can mint a Vercel token; Postgres and the Data API work with the static secret and with the minted token',
+    run: async (c, deps) => {
+      const s = needMode(c, 'M-02', 'static,oidc');
+      if (s) return s;
+      if (!(c.mode.static && c.mode.oidc)) return skip(`The resource is declared ${c.mode.raw}; M-02 applies to static,oidc.`);
+      const expected = 'static secrets synced, token minted, DB-01 and API-01 pass with both credentials';
+      const missing = missingStaticSet(c.env);
+      const rt = c.sc.resource_token ?? {};
+      const code = parseMintErrorCode(rt.response_body);
+      const parts = [
+        part('static secrets', missing.length ? fail(null, null, `not synced: ${missing.join(', ')}`) : pass()),
+        part('mint', c.minted ? pass() : fail(null, null, `${rt.status ?? 'no answer'}${code ? ` ${code}` : ''}: ${MINT_ERROR_HINTS[code] ?? rt.error ?? 'minting failed'}`)),
+        ...await runByIds(['static_postgres_url_login', 'static_service_role_rest', 'jit_postgres_login', 'api_rest_graphql_rows'], c, deps),
+      ];
+      return aggregate(expected, { missing_secrets: missing, minted: c.minted }, parts);
+    },
+  },
+];
+
+const staticDeclared = (c) => (c.mode.declared && !c.mode.static ? skip(`The resource is declared ${c.mode.raw} (no static credentials).`) : null);
+const needStatic = (c, key, name) => {
+  const s = staticDeclared(c);
+  if (s) return s;
+  if (!c.staticProbes) return skip('The static credential probes were not run.');
+  const r = c.staticProbes[key];
+  if (!r || r.skipped) return skip(r?.skipped ?? `${name} was not probed.`);
+  return null;
+};
+
+const STATIC_CHECKS = [
+  {
+    id: 'static_postgres_url_login',
+    group: 'credential_mode',
+    matrix: ['R-01'],
+    description: 'A static resource connects to Postgres with POSTGRES_URL (pooler), and reads and writes run (the write is rolled back)',
+    run: (c) => {
+      const s = needStatic(c, 'postgres_url', 'POSTGRES_URL');
+      if (s) return s;
+      const r = c.staticProbes.postgres_url;
+      const expected = `current_user = ${JIT_ROLE}, read ok, write ok`;
+      if (r.error) return fail(expected, { endpoint: r.endpoint, error: r.error, code: r.code }, 'POSTGRES_URL no longer logs in. A rotation or a sync may have changed the password.');
+      const actual = { endpoint: r.endpoint, current_user: r.current_user, read: r.read ?? null, write: r.write ?? null, ms: r.ms };
+      if (r.current_user !== JIT_ROLE) return fail(expected, actual);
+      const problems = ['read', 'write'].filter((k) => !r[k]?.ok).map((k) => `${k} failed: ${r[k]?.error ?? 'not run'}${r[k]?.code ? ` (${r[k].code})` : ''}`);
+      return problems.length ? fail(expected, actual, problems.join('; ')) : pass(expected, actual, 'The write ran in a transaction that was rolled back.');
+    },
+  },
+  {
+    id: 'static_service_role_rest',
+    group: 'credential_mode',
+    matrix: ['R-01'],
+    description: 'A static resource reads public.countries over REST with SUPABASE_SERVICE_ROLE_KEY',
+    run: (c) => {
+      const s = needStatic(c, 'rest_service_role', 'SUPABASE_SERVICE_ROLE_KEY');
+      if (s) return s;
+      const r = c.staticProbes.rest_service_role;
+      const expected = 'HTTP 200 with rows';
+      const actual = { status: r.status ?? null, row_count: r.row_count ?? null, ms: r.ms };
+      if (r.status !== 200) return fail(expected, { ...actual, error: r.error }, 'SUPABASE_SERVICE_ROLE_KEY is refused by the Data API.');
+      return r.row_count ? pass(expected, actual) : warn(expected, actual, `public.countries has no rows, so the read proves little. ${MIGRATION_HINT}`);
+    },
+  },
+  {
+    id: 'static_rotation_changed',
+    group: 'credential_mode',
+    matrix: ['R-02'],
+    description: 'After a secrets rotation on a static resource and a redeploy, every secret in ROTATION_BASELINE has a new fingerprint, and the static credentials still work',
+    run: async (c, deps) => {
+      const s = staticDeclared(c);
+      if (s) return s;
+      const baseline = parseBaseline(c.env.ROTATION_BASELINE);
+      if (c.env.ROTATION_BASELINE && !baseline) return fail('ROTATION_BASELINE is the JSON of fingerprints taken before the rotation', null, 'ROTATION_BASELINE is not a JSON object.');
+      if (!baseline) return skip('Not run: copy "static_fingerprints" from /api/diagnostics into ROTATION_BASELINE, rotate the secrets in the Vercel dashboard, then redeploy.');
+      const current = secretFingerprints(c.env);
+      const r = compareRotation(baseline, current);
+      const expected = 'every secret in the baseline has a new fingerprint, and the new credentials work';
+      const rotation = r.unchanged.length || r.missing.length
+        ? fail(expected, { rotated: r.rotated, unchanged: r.unchanged, missing: r.missing }, `${[...r.unchanged, ...r.missing].join(', ')} did not change in the baseline comparison. Redeploy after the rotation.`)
+        : pass(expected, { rotated: r.rotated });
+      const parts = [part('rotation', rotation), ...await runByIds(['static_postgres_url_login', 'static_service_role_rest'], c, deps)];
+      return aggregate(expected, { rotated: r.rotated, unchanged: r.unchanged, missing: r.missing }, parts);
+    },
+  },
+  {
+    id: 'static_branch_env_consistent',
+    group: 'credential_mode',
+    matrix: ['R-03'],
+    description: 'On a preview branch of a static resource, every Supabase env var that embeds a project ref (URL, Postgres URLs, user, host, JWT keys) names the same project, and it is not the parent',
+    run: (c) => {
+      const s = notKind(c, ['preview', 'custom'], 'R-03') || staticDeclared(c);
+      if (s) return s;
+      if (!c.env.POSTGRES_URL && !c.env.SUPABASE_SERVICE_ROLE_KEY) return skip('No static secrets in this deployment (an OIDC-only resource); see B-01 and B-02.');
+      const refs = envRefs(c.env);
+      const names = Object.keys(refs);
+      if (!names.length) return skip('No env var embeds a project ref.');
+      const byRef = {};
+      for (const [name, ref] of Object.entries(refs)) (byRef[ref] ??= []).push(name);
+      const expected = 'one project ref in every env var, not the parent';
+      const problems = [];
+      if (Object.keys(byRef).length > 1) problems.push(`The env vars name different projects: ${Object.entries(byRef).map(([ref, list]) => `${ref}: ${list.join(', ')}`).join('; ')}.`);
+      const parent = c.env.BRANCH_PARENT_PROJECT_REF;
+      if (parent && byRef[parent]) problems.push(`These env vars still point at the parent project ${parent}: ${byRef[parent].join(', ')}.`);
+      const actual = { refs: byRef };
+      if (problems.length) return fail(expected, actual, problems.join(' '));
+      return pass(expected, actual, parent ? undefined : 'BRANCH_PARENT_PROJECT_REF is not set, so only consistency was checked.');
+    },
+  },
+];
+
+function jitLoginCheck(key, id, label, envName) {
+  return {
+    id,
+    group: 'jit',
+    matrix: ['R-04'],
+    description: `The Management API JIT route and a pooler login (--jit=true) work with ${label}`,
+    run: (c) => {
+      if (!c.jitLogins) return skip('The JIT login probes were not run.');
+      const r = c.jitLogins[key];
+      if (!r || r.skipped) return skip(r?.skipped ?? `${envName} is not set.`);
+      const expected = `HTTP 200 on the JIT route and a login as ${JIT_ROLE}`;
+      const actual = { jit_status: r.management_api?.status ?? null, current_user: r.postgres_login?.current_user ?? null };
+      const problems = [];
+      if (r.management_api?.status !== 200) problems.push(`JIT route: ${r.management_api?.status ?? 'no answer'}${r.management_api?.error ? ` (${r.management_api.error})` : ''}`);
+      if (r.postgres_login?.current_user !== JIT_ROLE) problems.push(`login: ${r.postgres_login?.error ?? r.postgres_login?.skipped ?? `current_user ${r.postgres_login?.current_user}`}`);
+      return problems.length ? fail(expected, actual, problems.join('; ')) : pass(expected, actual);
+    },
+  };
+}
+
+const R04_CHECKS = [
+  jitLoginCheck('pat', 'jit_login_pat', 'a personal access token (JIT_PAT)', 'JIT_PAT'),
+  jitLoginCheck('oauth', 'jit_login_oauth', 'an OAuth or trusted-partner access token (JIT_OAUTH_TOKEN)', 'JIT_OAUTH_TOKEN'),
+];
+
 const CHECKS = [
   {
     id: 'supabase_url',
@@ -1097,7 +1418,9 @@ const CHECKS = [
     group: 'path',
     description: 'Server talks to Supabase with a Vercel Marketplace OIDC resource token, not static keys',
     run: (c) =>
-      c.isOidcPath
+      c.mode.declared && !c.mode.oidc
+        ? skip(`The resource is declared ${c.mode.raw} (no oidc), so static keys are expected.`)
+        : c.isOidcPath
         ? pass('vercel_oidc_marketplace', c.sc.auth_path)
         : fail('vercel_oidc_marketplace', c.sc.auth_path ?? null, 'No Vercel OIDC token was found, so static integration keys were used.'),
   },
@@ -1106,6 +1429,7 @@ const CHECKS = [
     group: 'path',
     description: 'No long-lived Supabase secret keys or Postgres passwords are present (oidc-only resources have no static secrets)',
     run: (c) => {
+      if (c.mode.declared && c.mode.static) return skip(`The resource is declared ${c.mode.raw}, so static secrets are expected; see M-01 and M-02.`);
       const present = STATIC_SECRET_ENV_VARS.filter((n) => c.env[n]);
       // Names only; also catches secret keys stored under other env var names.
       const secret = [...new Set([
@@ -1202,6 +1526,7 @@ const CHECKS = [
     run: (c) => {
       const s = needOidc(c);
       if (s) return s;
+      if (c.mode.declared && !c.mode.oidc) return skip(`The resource is declared ${c.mode.raw} (no oidc), so minting is expected to fail; see M-01.`);
       const rt = c.sc.resource_token || {};
       if (c.minted) return pass('token minted', { resource_id: rt.resource_id, cached: rt.cached ?? false });
       const code = parseMintErrorCode(rt.response_body);
@@ -1713,6 +2038,10 @@ const CHECKS = [
       return pass('valid entries for other tenants', actual);
     },
   },
+  ...BRANCH_CHECKS,
+  ...MODE_CHECKS,
+  ...STATIC_CHECKS,
+  ...R04_CHECKS,
   ...EXCHANGE_CHECKS,
   ...EXCHANGE_NEGATIVE_CHECKS,
   ...NEGATIVE_CHECKS,

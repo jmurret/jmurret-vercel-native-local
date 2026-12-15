@@ -150,6 +150,21 @@ function parseTargets(spec, ownUrl) {
   return { own: { ref: ownRef, url: own.origin }, targets, errors };
 }
 
+// B-03: BRANCH_SIBLING_TARGET is one entry (the parent project from a preview deployment, the branch from production).
+// It is probed like a CROSS_TENANT_TARGETS entry, so the spec to probe is both lists. Returns the spec to probe and
+// the sibling ({ ref } or { error }); the sibling is null when it is not set.
+function withSibling(spec, siblingSpec, ownUrl) {
+  if (!siblingSpec?.trim()) return { spec, sibling: null };
+  const { targets, errors } = parseTargets(siblingSpec, ownUrl);
+  if (errors.length || targets.length !== 1) {
+    const error = errors.length ? errors.map((e) => `${e.target ?? '(empty)'}: ${e.error}`).join(' ') : 'BRANCH_SIBLING_TARGET must be a single entry.';
+    return { spec, sibling: { error } };
+  }
+  const [{ ref }] = targets;
+  const already = parseTargets(spec, ownUrl).targets.some((t) => t.ref === ref);
+  return { spec: already ? spec : [spec, siblingSpec].filter(Boolean).join(','), sibling: { ref } };
+}
+
 const redact = (text, secrets) => secrets.filter(Boolean).reduce((out, secret) => out.split(secret).join('<redacted>'), text);
 
 // Only these fields of an error body are kept. Each is redacted before it is cut to length.
@@ -702,6 +717,7 @@ module.exports = {
   JIT_PROBES,
   normalizeGatewayVersion,
   parseTargets,
+  withSibling,
   isLegacyAnonKey,
   poolerRegion,
   runCrossTenant,

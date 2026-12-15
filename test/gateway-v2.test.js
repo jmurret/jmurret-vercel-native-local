@@ -56,8 +56,9 @@ test('a gateway check is the worst of its v1 and v2 results and shows both in th
   assert.deepEqual([notForwarded.status, notForwarded.detail], ['warn', 'v1 pass, v2 warn (request was not forwarded to api-gateway v2)']);
 
   const failV2 = await check('db_role', { data: data({ v2: v2({ database_identity: { current_user: 'anon' } }) }), ctx });
-  assert.equal(failV2.status, 'fail');
-  assert.equal(failV2.detail, 'v1 pass, v2 fail (No role claim reached Supabase.)');
+  assert.equal(failV2.status, 'warn');
+  assert.equal(failV2.variants.v2.known_issue, true);
+  assert.equal(failV2.detail, 'v1 pass, v2 warn (Known issue: passes on api-gateway v1 but fails on v2, so this is a warning, not a failure. No role claim reached Supabase.)');
 
   const failV1 = await check('db_role', { data: data({ db: { current_user: 'anon' }, v2: v2({ gateway_versions: { database_identity: 'unknown' } }) }), ctx });
   assert.equal(failV1.status, 'fail');

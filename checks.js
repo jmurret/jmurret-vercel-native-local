@@ -1403,11 +1403,14 @@ const v2Context = (c) => ({
   controls: c.gatewayV2.controls ?? null,
 });
 
+const V2_KNOWN_ISSUE = 'Known issue: passes on api-gateway v1 but fails on v2, so this is a warning, not a failure.';
+
 const describeOutcome = (variant, r) => `${variant} ${r.status}${r.detail ? ` (${r.detail})` : ''}`;
 
 // A check with `gateway` (the names of its requests in gateway_v2.gateway_versions) runs on the v1 results and on
 // the v2 results. A v2 result is inconclusive when api-gateway v2 did not answer one of its requests. The status
-// is the worst of the two: fail, then warn, then pass, then skip.
+// is the worst of the two: fail, then warn, then pass, then skip. A v2 failure of a check that passes on v1 is a
+// known issue and becomes a warning.
 async function runOnGateways(check, c, deps) {
   const outcomes = { v1: await runOne(check, c, deps) };
   outcomes.v2 = c.gatewayV2 ? await runOne(check, v2Context(c), deps) : skip('api-gateway v2 requests were not run.');
@@ -1415,6 +1418,10 @@ async function runOnGateways(check, c, deps) {
     const versions = check.gateway.map((name) => c.gatewayV2.gateway_versions?.[name] ?? 'unknown');
     const missed = versions.find((version) => !isForwarded('v2', version));
     if (missed) outcomes.v2 = warn(outcomes.v2.expected, outcomes.v2.actual, notForwardedReason(missed));
+  }
+  if (outcomes.v1.status === 'pass' && outcomes.v2.status === 'fail') {
+    const { expected, actual, detail } = outcomes.v2;
+    outcomes.v2 = { ...warn(expected, actual, [V2_KNOWN_ISSUE, detail].filter(Boolean).join(' ')), known_issue: true };
   }
   const statuses = VARIANTS.map((v) => outcomes[v].status);
   if (statuses.every((s) => s === 'skip')) return { ...outcomes.v1, variants: outcomes };

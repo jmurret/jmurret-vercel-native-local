@@ -16,6 +16,8 @@
 # .env.local has a publishable key. It needs the token to apply the migrations.
 # Step 3b deploys supabase/functions through the Management API with scripts/deploy-functions.sh
 # (the Edge Function checks need whoami-vercel). It needs the token. Set SKIP_FUNCTIONS=1 to skip it.
+# Step 3c offers to enable the pg_graphql extension (the GraphQL half of API-01) with scripts/enable-graphql.sh.
+# It asks only with a terminal and needs the token.
 # Step 4 offers to enable the Supabase IPv4 add-on when db.<project host> has no A record.
 # Step 5 enables JIT with scripts/enable-jit.sh.
 # Step 6 sets SUPABASE_ANON_KEY to the legacy anon key of this project when it is not set and
@@ -24,7 +26,7 @@
 # it reads the legacy anon key with the token, or asks for it (hidden). The target prompts run
 # only with a terminal.
 # Step 7 redeploys production.
-# A failure in step 3b, 4, 5, 6 or 7 only prints a warning.
+# A failure in step 3b, 3c, 4, 5, 6 or 7 only prints a warning.
 # Needs: vercel CLI, node, curl. Run `vercel link` once before.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -307,6 +309,15 @@ elif [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
   echo "WARNING: Edge Functions not deployed. No access token. Set SUPABASE_ACCESS_TOKEN and run pnpm run deploy-functions." >&2
 elif ! MGMT_URL="$mgmt" bash scripts/deploy-functions.sh "$ref"; then
   echo "WARNING: Edge Functions not deployed. Fix the error above and run pnpm run deploy-functions." >&2
+fi
+
+echo >&2
+echo "==> Step 3c: pg_graphql extension" >&2
+export SUPABASE_URL="$url"
+if [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
+  echo "WARNING: pg_graphql not checked. No access token. Run pnpm run enable-graphql with SUPABASE_ACCESS_TOKEN set." >&2
+elif ! MGMT_URL="$mgmt" bash scripts/enable-graphql.sh; then
+  echo "WARNING: pg_graphql not enabled. Fix the error above and run pnpm run enable-graphql." >&2
 fi
 
 echo >&2

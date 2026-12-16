@@ -417,10 +417,12 @@ module.exports = `<!DOCTYPE html>
           localStorage.setItem(SOAK_RUN_KEY, runId);
         }
         let misses = 0;
+        let from = 0;
+        const legs = [];
         for (;;) {
           let body;
           try {
-            const res = await fetch('/api/soak?runId=' + encodeURIComponent(runId), { cache: 'no-store' });
+            const res = await fetch('/api/soak?runId=' + encodeURIComponent(runId) + '&from=' + from, { cache: 'no-store' });
             if (res.status === 404) {
               localStorage.removeItem(SOAK_RUN_KEY);
               throw Object.assign(new Error('the run is unknown to the server'), { final: true });
@@ -444,11 +446,13 @@ module.exports = `<!DOCTYPE html>
           }
           if (body.status === 'failed' || body.status === 'cancelled') {
             localStorage.removeItem(SOAK_RUN_KEY);
-            throw new Error('the run ' + body.status + (body.error ? ': ' + (body.error.message || body.error) : ''));
+            throw new Error('the run ' + body.status + (body.error ? ': ' + body.error : ''));
           }
-          const logins = body.progress.logins;
-          const last = logins[logins.length - 1];
-          progress.textContent = 'Soak: ' + logins.length + ' logins' + (last ? ', last at ' + last.at_s + ' s' + (last.ok ? '' : ' (failed)') : '') + (body.progress.exchange ? ', exchanged' : '');
+          legs.push(...body.progress);
+          from = body.next;
+          const last = legs.length ? legs[legs.length - 1].login : null;
+          const exchanged = legs.some((leg) => leg.exchange);
+          progress.textContent = 'Soak: ' + legs.length + ' logins' + (last ? ', last at ' + last.at_s + ' s' + (last.ok ? '' : ' (failed)') : '') + (exchanged ? ', exchanged' : '');
           await wait(SOAK_POLL_MS);
         }
       } catch (err) {

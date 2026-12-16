@@ -1,4 +1,4 @@
-import { sleep } from 'workflow';
+import { sleep, getWritable } from 'workflow';
 import { startSoak, loginOnce, exchangeWhenDue, expiredIfDue, soakResult } from '../soak.js';
 import { poolerLoginParams } from '../pooler.js';
 import {
@@ -32,6 +32,13 @@ async function soakLeg(init, exchanged) {
   const atS = Math.round(elapsedMs / 1000);
   const exchange = exchanged ?? await exchangeWhenDue({ getToken, exchange: (subject) => exchangeResourceToken(subject), atS });
   const login = await loginOnce({ getToken, poolParams: init.poolParams, atS, firstExp: init.first.firstExp });
+  // Progress for GET /api/soak: one record per leg on the run's stream (step outputs are encrypted at rest).
+  const writer = getWritable().getWriter();
+  try {
+    await writer.write({ login, exchange });
+  } finally {
+    writer.releaseLock();
+  }
   return { login, exchanged: exchange, elapsedMs };
 }
 
@@ -60,6 +67,7 @@ async function finish(init, logins, exchanged, expired) {
     ? { skipped: init.skipped }
     : soakResult({ first: init.first, logins, exchanged, expired, intervalMs: INTERVAL_MS });
   const data = { soak };
+  await getWritable().close();
   return { data, checks: await runChecks(data, {}, { include: ['soak'] }) };
 }
 

@@ -32,7 +32,7 @@ The dashboard leads with the **test matrix**: 43 rows (`DB-01`…`DB-05`, `API-0
 | `DB-02` | `jit_postgres_login_session` | Same login on the session-mode port 5432 |
 | `DB-03` | `db_read_only_role` | Mints `?role=supabase_read_only_user`; the resource must allow that role (`invalid_role` fails with a hint). Reads succeed, the write fails with `42501` or `25006` |
 | `DB-04` | `jit_prisma_transaction_mode` | Real Prisma 6 client, `pgbouncer=true`. Needs `prisma generate` (runs in `postinstall`) |
-| `DB-05` | `soak_pool_token_refresh` | [`/api/soak`](#post-apisoak-and-get-apisoakrunidrunid) |
+| `DB-05` | `soak_pool_token_refresh` | [`/api/soak`](#post-apisoak-and-get-apisoakrunidrunidfromn) |
 | `API-01` | `api_rest_graphql_rows` | REST and GraphQL rows equal the rows read with the exchanged token. A secretless project has no static `service_role` key, so the exchanged `service_role` JWT is the reference |
 | `API-02` | `api_storage_round_trip` | List, upload, download (same bytes) and delete in the private bucket `vercel-oidc-probe` |
 | `API-03` | `api_storage_s3` | S3 `ListBuckets` with SigV4; needs the legacy anon key in `SUPABASE_ANON_KEY` (warns without it) |
@@ -50,7 +50,7 @@ The dashboard leads with the **test matrix**: 43 rows (`DB-01`…`DB-05`, `API-0
 | `N-03` | `neg_pooler_read_only_as_postgres` | A token minted for `supabase_read_only_user` cannot log in as `postgres` (CTRL-2127) |
 | `N-04` | `jit_postgres_login_no_jit` | Pooler login without `--jit=true`. It warns until CTRL-2151 is done |
 | `N-05` | every `cross_tenant_*` check, including `cross_tenant_exchange` | Needs `CROSS_TENANT_TARGETS`. The exchange of the other tenant must return `invalid_target` |
-| `N-07` | `soak_expired_token_refused` | Runs at the end of [`/api/soak`](#post-apisoak-and-get-apisoakrunidrunid), when the first tokens have expired (a run of 17 minutes or more): pooler, REST, Storage, Realtime and the exchange refuse them. A token with `nbf` in the future cannot be made here |
+| `N-07` | `soak_expired_token_refused` | Runs at the end of [`/api/soak`](#post-apisoak-and-get-apisoakrunidrunidfromn), when the first tokens have expired (a run of 17 minutes or more): pooler, REST, Storage, Realtime and the exchange refuse them. A token with `nbf` in the future cannot be made here |
 | `N-08` | `db_tampered_rejected`, `neg_tampered_refused` | A tampered signature on the Data API, the pooler, Storage, Realtime and the exchange (`invalid_grant`). A staging token on production cannot be made here |
 | `N-09` | `neg_postgres_role_on_apis` | The JIT token (role `postgres`) on REST (401/403), Storage (any 3xx/4xx), and a private Realtime channel join (`CHANNEL_ERROR`; the broadcast endpoint answers 202 before it authorizes, so it cannot show a refusal) |
 | `N-10` | `neg_mgmt_api_outside_jit` | `GET /v1/projects/<ref>/api-keys` with the resource token and with the exchanged token must return 403 (a 401 warns) |
@@ -109,12 +109,12 @@ Handled by [`api/negative-burst.js`](./api/negative-burst.js) (`maxDuration` 300
 
 The run rate-limits the exchange of this project for about a minute, so `TX-01`, `TX-04` and `TX-05` can fail if `/api/diagnostics` runs right after it. The per-address traffic leaves from the shared egress of Vercel, so the limit can also trip because of other traffic. Until the burst runs, `X-08` and `X-09` show "Not run".
 
-### `POST /api/soak` and `GET /api/soak?runId=<runId>`
+### `POST /api/soak` and `GET /api/soak?runId=<runId>&from=<n>`
 
 The soak runs as a [Vercel Workflow](https://workflow-sdk.dev) ([`workflows/soak.mjs`](./workflows/soak.mjs)), not inside one request, because a function cannot run past 800 s (`maxDuration`) and the soak needs 17 minutes or more. Press "Run 30-min soak" on the dashboard. The dashboard starts a run, polls it every 5 seconds, and keeps the run id in `localStorage`, so closing the tab does not stop the run and a reload resumes it.
 
 - `POST /api/soak?minutes=<1..30>` starts a run (default 30) and returns `{ "runId", "minutes" }`. While a run is pending or running, it answers `409` with that run's `runId`.
-- `GET /api/soak?runId=<runId>` returns `{ status, progress: { logins, exchange }, result? }`. `status` is `pending`, `running`, `completed`, `failed` or `cancelled`. `result` (`{ data, checks }`, with the `soak_pool_token_refresh`, `soak_exchange_near_expiry` and `soak_expired_token_refused` checks) is present when the run is `completed`.
+- `GET /api/soak?runId=<runId>&from=<n>` returns `{ status, progress, next, result? }`: `progress` are the `{ login, exchange }` records of the legs from index `n` on, and `next` is the `from` of the next poll. `status` is `pending`, `running`, `completed`, `failed` or `cancelled`. `result` (`{ data, checks }`, with the `soak_pool_token_refresh`, `soak_exchange_near_expiry` and `soak_expired_token_refused` checks) is present when the run is `completed`.
 
 From a shell, with a deployment behind Deployment Protection:
 

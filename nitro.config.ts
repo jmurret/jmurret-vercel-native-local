@@ -5,6 +5,6 @@ export default defineNitroConfig({
   modules: ["workflow/nitro"],
   vercel: { entryFormat: "node" },
   routes: {
-    "/**": { handler: "./server.js", format: "node" },
+    "/**": { handler: "./nitro-handler.mjs", format: "node" },
   },
 });

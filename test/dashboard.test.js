@@ -138,9 +138,9 @@ const SOAK_RESULT = { data: { soak: { logins: [] } }, checks: { results: [check(
 
 test('dashboard: a saved soak run is resumed on load, and its result replaces the soak checks', async () => {
   const { page, store, urls, respond, nodes } = loadDashboard({ soakRunId: 'wrun_1' });
-  assert.ok(urls().includes('/api/soak/wrun_1'));
+  assert.ok(urls().includes('/api/soak?runId=wrun_1'));
   await respond('/api/diagnostics', DIAGNOSTICS);
-  await respond('/api/soak/wrun_1', ok({ status: 'completed', progress: { logins: [], exchange: null }, result: SOAK_RESULT }));
+  await respond('/api/soak?runId=wrun_1', ok({ status: 'completed', progress: { logins: [], exchange: null }, result: SOAK_RESULT }));
   assert.equal(nodes['soak-progress'].textContent, 'Soak finished.');
   assert.equal(store.soakRunId, undefined, 'the saved run id is cleared');
   assert.ok(page.results.some((r) => r.id === 'soak_pool_token_refresh'));
@@ -148,14 +148,14 @@ test('dashboard: a saved soak run is resumed on load, and its result replaces th
 
 test('dashboard: a failed soak run is reported and forgotten', async () => {
   const { store, respond, nodes } = loadDashboard({ soakRunId: 'wrun_2' });
-  await respond('/api/soak/wrun_2', ok({ status: 'failed', error: { message: 'boom' }, progress: { logins: [], exchange: null } }));
+  await respond('/api/soak?runId=wrun_2', ok({ status: 'failed', error: { message: 'boom' }, progress: { logins: [], exchange: null } }));
   assert.equal(nodes['soak-progress'].textContent, 'Soak failed: the run failed: boom');
   assert.equal(store.soakRunId, undefined);
 });
 
 test('dashboard: a run the server does not know is reported and forgotten', async () => {
   const { store, respond, nodes } = loadDashboard({ soakRunId: 'wrun_3' });
-  await respond('/api/soak/wrun_3', { ok: false, status: 404, json: async () => ({ error: 'Unknown run' }) });
+  await respond('/api/soak?runId=wrun_3', { ok: false, status: 404, json: async () => ({ error: 'Unknown run' }) });
   assert.match(nodes['soak-progress'].textContent, /^Soak failed: the run is unknown to the server/);
   assert.equal(store.soakRunId, undefined);
 });

@@ -8,7 +8,7 @@ const MAX_MINUTES = 30;
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 
-// Starts a soak run (DB-05, TX-03, N-07) and returns its id; poll GET /api/soak/<runId>.
+// Starts a soak run (DB-05, TX-03, N-07) and returns its id; poll GET /api/soak?runId=<id>.
 // ?minutes=<1..30> shortens the run (default 30). A second run is refused while one is pending or running.
 export default defineEventHandler(async (event) => {
   const asked = Number(event.url.searchParams.get("minutes"));

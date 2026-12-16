@@ -5,10 +5,12 @@ import { hydrateResourceIO, observabilityRevivers, parseStepName } from "workflo
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 
-// { status, progress: { logins, exchange }, result? }. Progress comes from the outputs of the finished soakLeg steps;
+// GET /api/soak?runId=<id> -> { status, progress: { logins, exchange }, result? }. (A dynamic route segment is not
+// routed by Nitro's Vercel output, so the id is a query parameter.) Progress comes from the outputs of the finished soakLeg steps;
 // result ({ data, checks }, as /api/soak used to send) is present once status is "completed".
 export default defineEventHandler(async (event) => {
-  const runId = event.context.params!.runId;
+  const runId = event.url.searchParams.get("runId");
+  if (!runId) return json({ error: "runId is required" }, 400);
   const world = await getWorld();
   const run = await world.runs.get(runId, { resolveData: "none" }).catch(() => null);
   if (!run) return json({ error: "Unknown run" }, 404);

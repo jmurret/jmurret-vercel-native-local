@@ -395,7 +395,7 @@ module.exports = `<!DOCTYPE html>
       }
     }
 
-    // The soak is a Vercel Workflow: POST /api/soak starts a run, GET /api/soak/<runId> reports it. The run lives on the
+    // The soak is a Vercel Workflow: POST /api/soak starts a run, GET /api/soak?runId=<runId> reports it. The run lives on the
     // server, so closing the tab does not stop it. The run id is kept in localStorage; a reload resumes polling.
     const SOAK_RUN_KEY = 'soakRunId';
     const SOAK_POLL_MS = 5000;
@@ -420,7 +420,7 @@ module.exports = `<!DOCTYPE html>
         for (;;) {
           let body;
           try {
-            const res = await fetch('/api/soak/' + runId, { cache: 'no-store' });
+            const res = await fetch('/api/soak?runId=' + encodeURIComponent(runId), { cache: 'no-store' });
             if (res.status === 404) {
               localStorage.removeItem(SOAK_RUN_KEY);
               throw Object.assign(new Error('the run is unknown to the server'), { final: true });

@@ -6,7 +6,7 @@ const soak = require('./api/soak');
 const negativeBurst = require('./api/negative-burst');
 const dashboardHtml = require('./dashboard');
 
-const server = http.createServer(async (req, res) => {
+async function handler(req, res) {
   const path = req.url.split('?')[0];
   if (path === '/' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -25,8 +25,13 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Not found' }));
   }
-});
+}
 
-server.listen(3000, () => {
-  console.log('Server running on http://localhost:3000');
-});
+// Nitro mounts the handler (nitro.config.ts); `node server.js` still serves it locally.
+if (require.main === module) {
+  http.createServer(handler).listen(3000, () => {
+    console.log('Server running on http://localhost:3000');
+  });
+}
+
+module.exports = handler;

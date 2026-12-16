@@ -124,6 +124,39 @@ test('sampleDisruption is not ok at the end while requests still fail, or when t
   assert.equal(r.ok_at_end, false);
 });
 
+// realtime-js reports CLOSED to the subscribe callback when a channel is unsubscribed, which removeAllChannels does.
+function teardownReportsClosed() {
+  const state = { callback: null };
+  const client = {
+    realtime: { setAuth: async () => {}, disconnect: () => {} },
+    channel: () => ({ subscribe: (cb) => { state.callback = cb; cb('SUBSCRIBED'); } }),
+    removeAllChannels: async () => { state.callback('CLOSED'); },
+  };
+  return { state, createClientImpl: () => client };
+}
+
+test('sampleDisruption does not count its own teardown as a socket close', async () => {
+  const rt = teardownReportsClosed();
+  const r = await sampleDisruption(TOKEN, {
+    baseUrl: 'https://abc.supabase.co', apikey: 'pub', ...clock(), durationMs: 4000, createClientImpl: rt.createClientImpl,
+    fetchImpl: async () => res(200, '[]'),
+  });
+  assert.equal(r.socket_joined, true);
+  assert.equal(r.socket_closes, 0);
+  assert.equal(r.ok_at_end, true);
+});
+
+test('sampleDisruption counts a close during the sample once, not again at teardown', async () => {
+  const rt = teardownReportsClosed();
+  const c = clock();
+  const r = await sampleDisruption(TOKEN, {
+    baseUrl: 'https://abc.supabase.co', apikey: 'pub', ...c, durationMs: 4000, createClientImpl: rt.createClientImpl,
+    fetchImpl: async () => { if (c.now() === 1000) rt.state.callback('CLOSED'); return res(200, '[]'); },
+  });
+  assert.equal(r.socket_closes, 1);
+  assert.equal(r.ok_at_end, false);
+});
+
 test('sampleDisruption treats a socket that never joined as unknown: only the requests count', async () => {
   const r = await sampleDisruption(TOKEN, {
     baseUrl: 'https://abc.supabase.co', apikey: 'pub', ...clock(), durationMs: 3000,

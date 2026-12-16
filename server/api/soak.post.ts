@@ -14,8 +14,11 @@ export default defineEventHandler(async (event) => {
   const asked = Number(event.url.searchParams.get("minutes"));
   const minutes = Number.isFinite(asked) && asked >= 1 ? Math.min(asked, MAX_MINUTES) : MAX_MINUTES;
   const world = await getWorld();
-  const { data } = await world.runs.list({ status: ["pending", "running"], resolveData: "none", pagination: {} });
-  const active = data.find((run) => parseWorkflowName(run.workflowName)?.shortName === "soakRun");
+  // The Vercel World takes one status per query (an array is rejected), so ask for each.
+  const lists = await Promise.all(
+    (["pending", "running"] as const).map((status) => world.runs.list({ status, resolveData: "none", pagination: {} })),
+  );
+  const active = lists.flatMap((list) => list.data).find((run) => parseWorkflowName(run.workflowName)?.shortName === "soakRun");
   if (active) return json({ error: "A soak run is already in progress", runId: active.runId }, 409);
   const run = await start(soakRun, [minutes]);
   return json({ runId: run.runId, minutes });

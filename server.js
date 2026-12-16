@@ -2,7 +2,6 @@ const http = require('http');
 const diagnostics = require('./api/diagnostics');
 const crossTenant = require('./api/cross-tenant');
 const crossTenantS3 = require('./api/cross-tenant-s3');
-const soak = require('./api/soak');
 const negativeBurst = require('./api/negative-burst');
 const dashboardHtml = require('./dashboard');
 
@@ -17,8 +16,6 @@ async function handler(req, res) {
     await crossTenant(req, res);
   } else if (path === '/api/cross-tenant-s3') {
     await crossTenantS3(req, res);
-  } else if (path === '/api/soak') {
-    await soak(req, res);
   } else if (path === '/api/negative-burst') {
     await negativeBurst(req, res);
   } else {

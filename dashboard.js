@@ -354,7 +354,7 @@ module.exports = `<!DOCTYPE html>
       if (late !== early) loadS3(late);
     }
 
-    // /api/soak and /api/negative-burst stream one JSON object per line: progress lines, then the result (or an error).
+    // /api/negative-burst streams one JSON object per line: progress lines, then the result (or an error).
     // onProgress(line) -> text for the progress span; onResult(line) stores the results.
     async function streamRun({ url, buttonId, progressId, label, onProgress, onResult }) {
       const button = document.getElementById(buttonId);
@@ -395,18 +395,67 @@ module.exports = `<!DOCTYPE html>
       }
     }
 
-    function runSoak() {
-      let logins = 0;
-      return streamRun({
-        url: '/api/soak', buttonId: 'soak', progressId: 'soak-progress', label: 'Soak',
-        onProgress: (line) => {
-          if (line.expired) return 'Soak: probing the expired tokens…';
-          if (!line.login) return null;
-          logins += 1;
-          return 'Soak: ' + logins + ' logins, last at ' + line.login.at_s + ' s' + (line.login.ok ? '' : ' (failed)');
-        },
-        onResult: (line) => { raw.soak = line.data; soakResults = line.checks.results; },
-      });
+    // The soak is a Vercel Workflow: POST /api/soak starts a run, GET /api/soak/<runId> reports it. The run lives on the
+    // server, so closing the tab does not stop it. The run id is kept in localStorage; a reload resumes polling.
+    const SOAK_RUN_KEY = 'soakRunId';
+    const SOAK_POLL_MS = 5000;
+    const SOAK_MAX_MISSES = 12;
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    async function runSoak() {
+      const button = document.getElementById('soak');
+      const progress = document.getElementById('soak-progress');
+      button.disabled = true;
+      try {
+        let runId = localStorage.getItem(SOAK_RUN_KEY);
+        if (!runId) {
+          progress.textContent = 'Soak starting…';
+          const res = await fetch('/api/soak', { method: 'POST', cache: 'no-store' });
+          const started = await res.json();
+          if (!res.ok && res.status !== 409) throw new Error(started.error || 'HTTP ' + res.status);
+          runId = started.runId; // 409: a run is already in progress, follow it
+          localStorage.setItem(SOAK_RUN_KEY, runId);
+        }
+        let misses = 0;
+        for (;;) {
+          let body;
+          try {
+            const res = await fetch('/api/soak/' + runId, { cache: 'no-store' });
+            if (res.status === 404) {
+              localStorage.removeItem(SOAK_RUN_KEY);
+              throw Object.assign(new Error('the run is unknown to the server'), { final: true });
+            }
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            body = await res.json();
+            misses = 0;
+          } catch (err) {
+            misses += 1;
+            if (err.final || misses >= SOAK_MAX_MISSES) throw new Error(err.final ? err.message : 'lost contact with the run (' + err.message + '); reload to resume');
+            await wait(SOAK_POLL_MS);
+            continue;
+          }
+          if (body.status === 'completed') {
+            localStorage.removeItem(SOAK_RUN_KEY);
+            raw.soak = body.result.data;
+            soakResults = body.result.checks.results;
+            progress.textContent = 'Soak finished.';
+            update();
+            return;
+          }
+          if (body.status === 'failed' || body.status === 'cancelled') {
+            localStorage.removeItem(SOAK_RUN_KEY);
+            throw new Error('the run ' + body.status + (body.error ? ': ' + (body.error.message || body.error) : ''));
+          }
+          const logins = body.progress.logins;
+          const last = logins[logins.length - 1];
+          progress.textContent = 'Soak: ' + logins.length + ' logins' + (last ? ', last at ' + last.at_s + ' s' + (last.ok ? '' : ' (failed)') : '') + (body.progress.exchange ? ', exchanged' : '');
+          await wait(SOAK_POLL_MS);
+        }
+      } catch (err) {
+        progress.textContent = 'Soak failed: ' + err.message;
+      } finally {
+        button.disabled = false;
+      }
     }
 
     function runBurst() {
@@ -420,6 +469,7 @@ module.exports = `<!DOCTYPE html>
     }
 
     document.getElementById('soak').addEventListener('click', runSoak);
+    if (localStorage.getItem(SOAK_RUN_KEY)) runSoak();
     document.getElementById('burst').addEventListener('click', runBurst);
 
     function load() {

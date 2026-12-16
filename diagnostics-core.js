@@ -143,10 +143,11 @@ const TOKEN_REFRESH_MARGIN_MS = 60_000;
 // Exchanges the deployment's Vercel OIDC token for a Marketplace resource token that the
 // Supabase resource trusts. Cached until shortly before it expires. Without a role, Vercel issues
 // the resource's default role (service_role); with one, it issues a token for that role.
-async function mintResourceToken(resourceId, oidcToken, role) {
+// { fresh: true } skips the cache, so a rotation watcher sees the kid Vercel signs with now.
+async function mintResourceToken(resourceId, oidcToken, role, { fresh = false } = {}) {
   const cacheKey = `${resourceId}:${role ?? ''}`;
   const cached = resourceTokenCache.get(cacheKey);
-  if (cached && cached.expiresAt - TOKEN_REFRESH_MARGIN_MS > Date.now()) {
+  if (!fresh && cached && cached.expiresAt - TOKEN_REFRESH_MARGIN_MS > Date.now()) {
     return { ...cached, cached: true };
   }
   const query = role ? `?role=${encodeURIComponent(role)}` : '';
@@ -171,12 +172,12 @@ async function mintResourceToken(resourceId, oidcToken, role) {
 
 // getIntegrationToken(req)(role) mints (or returns the cached) resource token for the request's deployment, for the
 // default role when `role` is undefined. A pool uses it as `password: () => getIntegrationToken(req)('postgres')`.
-function getIntegrationToken(req) {
+function getIntegrationToken(req, { fresh = false } = {}) {
   return async (role) => {
     const oidc = await getOidcToken(req);
     if (!oidc) throw new MintError('no Vercel OIDC token');
     if (!process.env.MARKETPLACE_RESOURCE_ID) throw new MintError('MARKETPLACE_RESOURCE_ID is not set');
-    return (await mintResourceToken(process.env.MARKETPLACE_RESOURCE_ID, oidc.token, role)).token;
+    return (await mintResourceToken(process.env.MARKETPLACE_RESOURCE_ID, oidc.token, role, { fresh })).token;
   };
 }
 
@@ -361,6 +362,16 @@ function randomKidToken(token) {
   const parsed = JSON.parse(Buffer.from(header, 'base64url').toString('utf8'));
   parsed.kid = randomBytes(12).toString('hex');
   return [Buffer.from(JSON.stringify(parsed)).toString('base64url'), ...rest].join('.');
+}
+
+// The token with a random `kid`, `header` and `claims` merged over its own, and its original signature bytes (so it
+// can never verify). K-11 uses it for an HS256 alg, a wrong iss and a past exp, each with a kid no key matches.
+function craftToken(token, { header = {}, claims = {} } = {}) {
+  const [h, p, signature] = token.split('.');
+  const encode = (part) => Buffer.from(JSON.stringify(part)).toString('base64url');
+  const parsedHeader = { ...JSON.parse(Buffer.from(h, 'base64url').toString('utf8')), ...header, kid: randomBytes(12).toString('hex') };
+  const parsedClaims = { ...JSON.parse(Buffer.from(p, 'base64url').toString('utf8')), ...claims };
+  return [encode(parsedHeader), encode(parsedClaims), signature].join('.');
 }
 
 async function requestJitAccess(token, ref = SUPABASE_URL_INFO.project_ref) {
@@ -576,6 +587,7 @@ module.exports = {
   tamper,
   randomRef,
   randomKidToken,
+  craftToken,
   loginWithToken,
   loginPooler,
   noJitTokenResult,

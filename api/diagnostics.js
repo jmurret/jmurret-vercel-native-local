@@ -26,6 +26,7 @@ const {
   resolveRoleCredential,
   resolveJitCredential,
   requestJitAccess,
+  craftToken,
   READ_ONLY_ROLE,
   POOLER_SESSION_PORT,
   readWrite,
@@ -238,6 +239,8 @@ async function runDiagnostics(req) {
       exchange: (params, forRef) => postExchange(params, forRef),
       tamper,
       randomRef,
+      craft: craftToken,
+      requestJit: (token) => requestJitAccess(token),
     }),
   ]);
 

@@ -44,8 +44,21 @@ function loadDashboard(storage = {}) {
     },
   };
   const document = { createElement: fakeNode, getElementById: (id) => (nodes[id] ??= fakeNode()), querySelectorAll: () => [] };
-  const run = new Function('document', 'localStorage', 'fetch', 'location', 'history', 'window', `${SCRIPT}\nreturn { get results() { return results; } };`);
-  const page = run(document, localStorage, fetchImpl, { hash: '', pathname: '/', search: '' }, { replaceState() {} }, { addEventListener() {} });
+  // Timers do not run on their own: a test fires them with tick(), and reads the delay the page asked for.
+  const timers = [];
+  const setTimeout = (fn, ms) => {
+    timers.push({ fn, ms });
+  };
+  const run = new Function('document', 'localStorage', 'fetch', 'location', 'history', 'window', 'setTimeout', `${SCRIPT}\nreturn { get results() { return results; } };`);
+  const page = run(document, localStorage, fetchImpl, { hash: '', pathname: '/', search: '' }, { replaceState() {} }, { addEventListener() {} }, setTimeout);
+  const tick = async () => {
+    const timer = timers.shift();
+    assert.ok(timer, 'no timer is waiting');
+    timer.fn();
+    await flush();
+    await flush();
+    return timer.ms;
+  };
   const urls = () => pending.map((p) => p.url);
   async function respond(prefix, response) {
     const call = pending.find((p) => p.url.startsWith(prefix) && !p.done);
@@ -55,7 +68,7 @@ function loadDashboard(storage = {}) {
     await flush();
     await flush();
   }
-  return { page, store, urls, respond, nodes };
+  return { page, store, urls, respond, nodes, tick };
 }
 
 const DIAGNOSTICS = ok({ checks: { results: [{ id: 'auth_path', group: 'path', description: 'x', status: 'pass' }] }, data: {} });
@@ -158,4 +171,42 @@ test('dashboard: a run the server does not know is reported and forgotten', asyn
   await respond('/api/soak?runId=wrun_3', { ok: false, status: 404, json: async () => ({ error: 'Unknown run' }) });
   assert.match(nodes['soak-progress'].textContent, /^Soak failed: the run is unknown to the server/);
   assert.equal(store.soakRunId, undefined);
+});
+
+// ---- rotation watcher (K-01 to K-04, K-07) ----
+const ROTATION_RESULT = {
+  data: { rotation: { events: {} } },
+  checks: { results: [{ id: 'rotation_new_kid_accepted', group: 'rotation', description: 'x', status: 'pass', matrix: ['K-02'] }] },
+};
+const LEG = { at_s: 600, phase: 'published', signing_kid: 'A', jwks_kids: ['A', 'B'], events: { published_at_s: 300, activated_at_s: null, removed_at_s: null } };
+
+test('dashboard: a saved rotation run is resumed, shows its progress, and its result fills the K rows', async () => {
+  const { page, store, urls, respond, nodes, tick } = loadDashboard({ rotationRunId: 'wrun_r1' });
+  assert.ok(urls().some((u) => u.startsWith('/api/rotation?runId=wrun_r1&from=0')));
+  await respond('/api/diagnostics', DIAGNOSTICS);
+  await respond('/api/rotation?runId=wrun_r1', ok({ status: 'running', progress: [LEG], next: 1 }));
+  assert.equal(nodes['rotation-progress'].textContent, 'Watch: 1 checks, phase published, signing kid A, JWKS [A, B], published +300 s');
+  assert.equal(await tick(), 10000, 'the watcher is polled every 10 s');
+  await respond('/api/rotation?runId=wrun_r1&from=1', ok({ status: 'completed', progress: [], next: 1, result: ROTATION_RESULT }));
+  assert.equal(nodes['rotation-progress'].textContent, 'Watch finished.');
+  assert.equal(store.rotationRunId, undefined, 'the saved run id is cleared');
+  assert.ok(page.results.some((r) => r.id === 'rotation_new_kid_accepted' && r.status === 'pass'));
+});
+
+test('dashboard: a failed rotation run is reported and forgotten; the soak run key is separate', async () => {
+  const { store, respond, nodes, urls } = loadDashboard({ rotationRunId: 'wrun_r2' });
+  await respond('/api/rotation?runId=wrun_r2', ok({ status: 'failed', error: 'boom', progress: [], next: 0 }));
+  assert.equal(nodes['rotation-progress'].textContent, 'Watch failed: the run failed: boom');
+  assert.equal(store.rotationRunId, undefined);
+  assert.ok(!urls().some((u) => u.startsWith('/api/soak')));
+});
+
+test('dashboard: a K row with no result says how to run it', async () => {
+  const { nodes, respond } = loadDashboard();
+  await respond('/api/diagnostics', DIAGNOSTICS);
+  const textOf = (node) => (node ? [node.textContent ?? '', ...(node.children ?? []).map(textOf)].join(' ') : '');
+  const row = (id) => textOf(nodes.checks.children.find((c) => c && c.id === id));
+  assert.match(row('K-01'), /press "Watch rotation"/);
+  assert.match(row('K-10'), /press "Run burst"/);
+  assert.match(row('K-11'), /No check has run|Not run|skipped/i);
 });

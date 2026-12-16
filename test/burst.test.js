@@ -79,3 +79,64 @@ test('without the burst the checks skip with the instruction to run it', async (
     assert.match(r.detail, /Run burst/);
   }
 });
+
+// ---- K-10: 100 JIT requests with random kid values ----
+const jitHarness = (answer = () => ({ status: 403, ms: 10 }), step = 5) => {
+  let t = 0;
+  const calls = [];
+  const requestJit = async (token) => { calls.push(token); t += step; return answer(token, calls.length); };
+  return { calls, requestJit, now: () => t };
+};
+
+async function jitBurst(answer, step) {
+  const j = jitHarness(answer, step);
+  const h = harness();
+  const burst = await h.run({ requestJit: j.requestJit, jitToken: 'jit', now: j.now, emit: () => {}, sleep: async () => {} });
+  return { burst, j, h };
+}
+
+test('K-10 sends 100 JIT requests with random kids, before the X-09 calls, and passes on all 403s', async () => {
+  const events = [];
+  const j = jitHarness();
+  const h = harness();
+  const burst = await h.run({ requestJit: j.requestJit, jitToken: 'jit', emit: (e) => events.push(e.phase) });
+  assert.equal(j.calls.length, 100);
+  assert.ok(j.calls.every((t) => t === 'kid:jit'));
+  assert.equal(events[0], 'jit_unknown_kid');
+  assert.equal(burst.jit_unknown_kid.calls.length, 100);
+  const r = await check('burst_jit_unknown_kid', { data: { burst: { ...burst, jit_unknown_kid: { ...burst.jit_unknown_kid, elapsed_ms: 4000 } } }, ctx: {} });
+  assert.equal(r.status, 'pass', r.detail);
+  assert.deepEqual(r.matrix, ['K-10']);
+  assert.match(r.detail, /mgmt-api logs/);
+});
+
+test('K-10 fails on a 200 or a 5xx, and on a 4xx that is not 403', async () => {
+  for (const [label, answer, expected] of [
+    ['accepted', () => ({ status: 200, ms: 10 }), 'fail'],
+    ['5xx', (_t, n) => ({ status: n === 7 ? 502 : 403, ms: 10 }), 'fail'],
+    ['401', (_t, n) => ({ status: n === 3 ? 401 : 403, ms: 10 }), 'fail'],
+    ['rate limited', (_t, n) => ({ status: n === 3 ? 429 : 403, ms: 10 }), 'warn'],
+  ]) {
+    const { burst } = await jitBurst(answer);
+    const r = await check('burst_jit_unknown_kid', { data: { burst: { ...burst, jit_unknown_kid: { ...burst.jit_unknown_kid, elapsed_ms: 1000 } } }, ctx: {} });
+    assert.equal(r.status, expected, label);
+  }
+});
+
+test('K-10 warns when the 100 requests took longer than 10 s or the latency grows', async () => {
+  const { burst: slowWindow } = await jitBurst(() => ({ status: 403, ms: 10 }));
+  slowWindow.jit_unknown_kid.elapsed_ms = 25_000;
+  assert.equal((await check('burst_jit_unknown_kid', { data: { burst: slowWindow }, ctx: {} })).status, 'warn');
+  const { burst: slow } = await jitBurst((_t, n) => ({ status: 403, ms: n > 5 ? 900 : 100 }));
+  slow.jit_unknown_kid.elapsed_ms = 1000;
+  assert.equal((await check('burst_jit_unknown_kid', { data: { burst: slow }, ctx: {} })).status, 'warn');
+});
+
+test('K-10 skips without a JIT token, without the burst, and its row is not manual', async () => {
+  const burst = await harness().run();
+  assert.deepEqual(burst.jit_unknown_kid, { skipped: 'no JIT resource token' });
+  assert.equal((await check('burst_jit_unknown_kid', { data: { burst }, ctx: {} })).status, 'skip');
+  const none = await check('burst_jit_unknown_kid', { data: {}, ctx: {} });
+  assert.equal(none.status, 'skip');
+  assert.match(none.detail, /Run burst/);
+});

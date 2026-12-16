@@ -44,6 +44,13 @@ const CATALOG = [
   { id: 'R-02', test: 'Request a secrets rotation on a static resource', expected: 'Rotates as before (set ROTATION_BASELINE to the fingerprints from before the rotation)' },
   { id: 'R-03', test: 'Preview branch on a static resource', expected: 'Branch env vars are synced as before, and the recent preview env-var fixes still hold' },
   { id: 'R-04', test: 'PAT and OAuth or trusted-partner JIT logins', expected: 'Still succeed; they share the mgmt-api JIT route' },
+  { id: 'K-01', test: 'Vercel publishes a new signing key but keeps signing with the current one', expected: 'Existing tokens keep working everywhere; the new kid is published within the JWKS max-age (the app cannot see mgmt-api or the TPA worker: read their logs)', rotation: true },
+  { id: 'K-02', test: 'Vercel starts signing with the new key', expected: 'Tokens with the new kid work for Postgres (JIT), Data API, Storage, Realtime and the exchange, with no failed requests', rotation: true },
+  { id: 'K-03', test: 'Vercel stops signing with the old key and removes it', expected: 'Tokens signed with the removed key are refused by JIT and the exchange within max-age, and by Data API, Storage and Realtime within the agreed time (ROTATION_ACCEPT_WITHIN_S)', rotation: true },
+  { id: 'K-04', test: 'Out-of-band rotation: Vercel signs right away with a brand-new key (the staging trigger signs at least 10 minutes after publish, so this is approximated)', expected: 'JIT and the exchange accept the new kid at once; Data API, Storage and Realtime accept it within the agreed time (ROTATION_ACCEPT_WITHIN_S)', rotation: true },
+  { id: 'K-07', test: 'Watch the services while a rotation reaches a project', expected: 'PostgREST restarts and Realtime sockets disconnect (known until CTRL-2244 and CTRL-2246); clients recover with no manual step', rotation: true },
+  { id: 'K-10', test: 'Send 100 JIT tokens with random kid values from one pod within 10 seconds (X-09 covers the exchange)', expected: 'All are refused with 403 and no 5xx; JIT fetches the JWKS at most once per throttle interval (CTRL-2475). The fetch count is only in the mgmt-api logs', burst: true },
+  { id: 'K-11', test: 'Send JIT and exchange tokens with alg HS256, a wrong iss, or a past exp, each with an unknown kid', expected: 'All are refused, as in N-07 and N-08, and neither path fetches the JWKS (CTRL-2526). The fetch count is only in the mgmt-api logs' },
 ];
 
 const IDS = CATALOG.map((row) => row.id);

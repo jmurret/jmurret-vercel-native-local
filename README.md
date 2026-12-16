@@ -24,7 +24,7 @@ For a project on a local platform stack (`mise fullstack`), run `pnpm run bootst
 
 ## Test matrix
 
-The dashboard leads with the **test matrix**: 43 rows (`DB-01`…`DB-05`, `API-01`…`API-04`, `TX-01`…`TX-07c`, the negative rows `N-01`…`N-10` and `X-02`…`X-09`, and the branching, credential-mode and regression rows `B-01`…`B-04`, `M-01`, `M-02` and `R-01`…`R-04`, defined in [`matrix.js`](./matrix.js)). Each row shows its id and a pass, warning, fail, skipped or manual pill, with the test and the expected result. A row passes only when every check that serves it passes; a skipped check makes the row skipped. Open a row to see its checks. The other checks are under "Supporting checks". Every check lists its rows in `matrix`, and `checks.matrix` in the JSON gives the rolled-up status of each row.
+The dashboard leads with the **test matrix**: 50 rows (`DB-01`…`DB-05`, `API-01`…`API-04`, `TX-01`…`TX-07c`, the negative rows `N-01`…`N-10` and `X-02`…`X-09`, the branching, credential-mode and regression rows `B-01`…`B-04`, `M-01`, `M-02` and `R-01`…`R-04`, and the signing-key rotation rows `K-01`…`K-04`, `K-07`, `K-10` and `K-11`, defined in [`matrix.js`](./matrix.js)). Each row shows its id and a pass, warning, fail, skipped or manual pill, with the test and the expected result. A row passes only when every check that serves it passes; a skipped check makes the row skipped. Open a row to see its checks. The other checks are under "Supporting checks". Every check lists its rows in `matrix`, and `checks.matrix` in the JSON gives the rolled-up status of each row.
 
 | Row | Check ids | Notes |
 |---|---|---|
@@ -71,10 +71,17 @@ The dashboard leads with the **test matrix**: 43 rows (`DB-01`…`DB-05`, `API-0
 | `R-02` | `static_rotation_changed` | Two steps: copy the fingerprints that the dashboard shows (`data.static_fingerprints`) into `ROTATION_BASELINE`, request the rotation, redeploy. The check passes when every baseline secret changed and the checks of `R-01` still pass. Skipped without a baseline |
 | `R-03` | `static_branch_env_consistent` | Preview or custom environment with static secrets. Every Supabase env var that embeds a project ref (URLs, Postgres URLs, `POSTGRES_USER`, `POSTGRES_HOST`, `ref` claim of the JWT keys) names the same project, and it is not `BRANCH_PARENT_PROJECT_REF` |
 | `R-04` | `jit_login_pat`, `jit_login_oauth` | The Management API JIT route and a pooler login with `--jit=true`, using the token in `JIT_PAT` (a personal access token) and in `JIT_OAUTH_TOKEN` (an OAuth or trusted-partner access token). Each is skipped without its token. Test-only: do not keep these tokens on a secretless production project |
+| `K-01` | `rotation_publish_no_impact` | Only from [`/api/rotation`](#signing-key-rotation-k-rows). Between the first sight of a new key in Vercel's JWKS and the first token signed with it, every fresh token works on JIT (pooler login), REST, Storage, Realtime and the exchange. Whether the new kid reached mgmt-api and the TPA worker is not visible to the app: read their logs |
+| `K-02` | `rotation_new_kid_accepted` | Only from `/api/rotation`. After Vercel signs with the new key, no request with a new-kid token is refused on any surface |
+| `K-03` | `rotation_removed_kid_refused` | Only from `/api/rotation`. The watcher holds the last token signed with the old key. After the old key leaves the JWKS, JIT and the exchange refuse it within 300 s (the JWKS `max-age`), and REST, Storage and Realtime within `ROTATION_ACCEPT_WITHIN_S`. Skipped when the held token expired before the removal: use a grace period of 10 minutes or less |
+| `K-04` | `rotation_activation_latency` | Only from `/api/rotation`. JIT and the exchange accept the new kid on the first check; REST, Storage and Realtime within `ROTATION_ACCEPT_WITHIN_S` (default 300). The staging trigger signs at least 10 minutes after it publishes, so this approximates a brand-new key |
+| `K-07` | `rotation_service_disruption` | Only from `/api/rotation`. Every check samples REST once a second for 20 s and holds a Realtime socket. Errors that recover warn (known until CTRL-2244 and CTRL-2246); errors that do not recover fail |
+| `K-10` | `burst_jit_unknown_kid` | Only from [`/api/negative-burst`](#get-apinegative-burst). 100 JIT route requests with random `kid` values (20 at a time) must all return 403, with no 5xx and flat latency. The count of JWKS fetches is only in the mgmt-api logs |
+| `K-11` | `neg_crafted_unknown_kid` | Part of every `/api/diagnostics` run. A token with `alg` HS256, a wrong `iss` or a past `exp`, each with an unknown `kid`, is refused on the JIT route (401 or 403) and on the exchange (`invalid_grant`). That the JWKS is not fetched is only visible in the mgmt-api logs |
 
-Not in the matrix, because one deployment cannot make them: `R-05` (the time to create a warm Vercel-managed project, OIDC against static, CTRL-2406 and CTRL-2407), `N-02` (a token with no role claim), `N-06` (a token of another Vercel installation), `N-11` (a removed team member), `X-01` (the exchange flag off), `X-06` (a token of another environment) and `X-10` (reading the exchange logs).
+Not in the matrix, because one deployment cannot make them: `R-05` (the time to create a warm Vercel-managed project, OIDC against static, CTRL-2406 and CTRL-2407), `N-02` (a token with no role claim), `N-06` (a token of another Vercel installation), `N-11` (a removed team member), `X-01` (the exchange flag off), `X-06` (a token of another environment) and `X-10` (reading the exchange logs). The signing-key rotation cases `K-05`, `K-06`, `K-08`, `K-09` and `K-12` to `K-15` need control of mgmt-api, the JWKS URL, a cron or the alerts: their manual steps are under [Signing-key rotation](#signing-key-rotation-k-rows).
 
-Each negative check passes only when the request is refused. A 2xx answer fails the check as a regression. A network error, a 5xx or a rate limit warns, because it proves nothing. The checks of the exchange also warn when the control exchange (`token_exchange_ok`) did not return 200, and the pooler checks warn when the control login (`jit_postgres_login`) did not succeed. The checks use no token in their output: results hold statuses, OAuth error codes and error texts cut to 200 characters. Every run of `/api/diagnostics` sends 10 more exchange requests (the limit is 60 a minute per project) and 3 pooler logins.
+Each negative check passes only when the request is refused. A 2xx answer fails the check as a regression. A network error, a 5xx or a rate limit warns, because it proves nothing. The checks of the exchange also warn when the control exchange (`token_exchange_ok`) did not return 200, and the pooler checks warn when the control login (`jit_postgres_login`) did not succeed. The checks use no token in their output: results hold statuses, OAuth error codes and error texts cut to 200 characters. Every run of `/api/diagnostics` sends 13 more exchange requests (the limit is 60 a minute per project), 3 pooler logins and 3 JIT route requests (`K-11`).
 
 `pnpm run bootstrap` applies `supabase/migrations/20261214000000_add-test-matrix-fixtures.sql` (sample countries, `public.realtime_probe`, the bucket) and deploys the three new Edge Functions.
 
@@ -101,13 +108,14 @@ Procedures:
 
 ### `GET /api/negative-burst`
 
-Handled by [`api/negative-burst.js`](./api/negative-burst.js) (`maxDuration` 300 in `vercel.json`). Press "Run burst (X-08, X-09)" on the dashboard, or `curl -N '<url>/api/negative-burst'`. It streams newline-delimited JSON (progress lines, then the result). The run takes about 90 seconds and has three steps:
+Handled by [`api/negative-burst.js`](./api/negative-burst.js) (`maxDuration` 300 in `vercel.json`). Press "Run burst (X-08, X-09, K-10)" on the dashboard, or `curl -N '<url>/api/negative-burst'`. It streams newline-delimited JSON (progress lines, then the result). The run takes about 90 seconds and has four steps:
 
+0. `K-10`: 100 JIT route requests (`POST /v1/projects/<ref>/database/jit`) with the `postgres` token and a random `kid`, 20 at a time. Each must return 403, with no 5xx and a p95 latency within 3 times the first 5 calls, and all 100 must go out within 10 s (the throttle interval). They do not count against the exchange limit. Skipped without a JIT token.
 1. `X-09`: 30 exchanges whose subject token has a random `kid` (5 at a time). Each must return `invalid_grant`, with no 5xx and a p95 latency within 3 times the first 5 calls.
 2. It waits 65 seconds, so step 1 does not count against the limit of step 3.
 3. `X-08`: 70 exchanges for this project (10 at a time) must return `temporarily_unavailable` at least once (the limit is 60 a minute). Then it sends exchanges for random project refs (20 at a time, up to 650) until the per-address limit trips. If it does not trip, the check warns: an unknown ref may be answered with 404 before the limiter.
 
-The run rate-limits the exchange of this project for about a minute, so `TX-01`, `TX-04` and `TX-05` can fail if `/api/diagnostics` runs right after it. The per-address traffic leaves from the shared egress of Vercel, so the limit can also trip because of other traffic. Until the burst runs, `X-08` and `X-09` show "Not run".
+The run rate-limits the exchange of this project for about a minute, so `TX-01`, `TX-04` and `TX-05` can fail if `/api/diagnostics` runs right after it. The per-address traffic leaves from the shared egress of Vercel, so the limit can also trip because of other traffic. Until the burst runs, `X-08`, `X-09` and `K-10` show "Not run".
 
 ### `POST /api/soak` and `GET /api/soak?runId=<runId>&from=<n>`
 
@@ -128,6 +136,52 @@ One leg per minute: a step mints a new token through a pooler login (a new conne
 The first tokens stay in the run state until the expired-token probes run, and they live 15 minutes. Inspect runs with `npx workflow inspect runs --backend vercel --project <project> --team <team>`.
 
 A preview deployment runs in the `preview` environment, and the Supabase side rejects its tokens (`Vercel OIDC token environment not allowed`), so run the soak on a production-target deployment.
+
+### Signing-key rotation (K rows)
+
+Vercel signs resource tokens with a key it rotates. [`/api/rotation`](./server/api/rotation.post.ts) watches a rotation from the deployment's side as a [Vercel Workflow](https://workflow-sdk.dev) ([`workflows/rotation.mjs`](./workflows/rotation.mjs), logic in [`rotation.js`](./rotation.js)). Each check:
+
+- fetches `<resource token iss>/jwks.json` without a cache and records the kids;
+- mints fresh tokens (never from the app's cache) and records the `kid` Vercel signs with;
+- probes JIT (a pooler login), REST, Storage, Realtime (a join of a public channel) and the exchange with the fresh tokens, and, once Vercel signs with a new key, with the **held** token: the last one signed with the old key;
+- samples REST once a second for 20 s and holds a Realtime socket (`K-07`).
+
+It checks every 30 s within 20 minutes of an event (new key published, new key signing, old key removed) and every 2 minutes otherwise. It ends after `hours`, or 20 minutes after the old key leaves the JWKS. A held token lives 15 minutes, so activate the new key with a grace period of 10 minutes or less, or `K-03` is skipped.
+
+- `POST /api/rotation?hours=<n>` starts a run (default 2, at most 48) and returns `{ "runId", "hours" }`. While a run is pending or running, it answers `409` with that run's `runId`.
+- `GET /api/rotation?runId=<runId>&from=<n>` returns `{ status, progress, next, result? }`, like `/api/soak`. `progress` has one record per check (the phase, the signing kid, the kids in the JWKS, what each surface answered, the events so far). `result` (`{ data, checks }`, with the checks of `K-01` to `K-04` and `K-07`) is present when the run is `completed`.
+
+| Env var | Used by | Meaning |
+|---|---|---|
+| `ROTATION_ACCEPT_WITHIN_S` | `K-03`, `K-04` | Seconds that REST, Storage and Realtime have to accept a new key, or refuse a removed one. Default 300 (one JWKS `max-age`). CTRL-2523 has not agreed a time. Slower warns; never fails. JIT and the exchange always have 300 s (`K-03`) or must accept at once (`K-04`) |
+
+The probes assume that Realtime answers `CHANNEL_ERROR` to a public-channel join with a token that no key verifies. Confirm it on the first run in staging: a `K-02` refusal on `realtime` before the first rotation would point at the probe, not at Vercel.
+
+**Manual steps**
+
+*Run the watcher (K-01 to K-04, K-07), staging only (Vercel lets us trigger a rotation there):*
+
+1. Press "Watch rotation (K-01 to K-04, K-07)" on the dashboard, or `vercel curl "/api/rotation?hours=2" -- -X POST`. Wait until the progress line shows the signing kid and the JWKS kids.
+2. In Vercel's settings for the integration, choose *Rotate Resource Token Signing Key* with **Manual** activation. Manual activation lets you choose the grace period of the old key when you activate the new one, which `K-03` needs. Automatic activation (signing starts in about 10 minutes) works for `K-01`, `K-02`, `K-04` and `K-07`.
+3. Wait until the progress line shows `published` (up to 5 minutes, for the CDN cache). Then wait at least 10 minutes: Vercel does not allow activating a new key sooner.
+4. Activate the new key. Choose a grace period of 10 minutes or less for the old key, so the held token is still valid when the old key is removed (`K-03`).
+5. Leave the run going until it ends, 20 minutes after `removed`. Closing the tab does not stop it, and a reload resumes the polling.
+6. Copy the status of `K-01` to `K-04` and `K-07` into the Staging column of the verification plan, and file an issue for every fail. `K-04` is an approximation of an out-of-band rotation (see the row).
+7. Read the mgmt-api and TPA worker logs for the JWKS refetch that followed `published`: the app cannot see it (`K-01`).
+
+*K-07 by hand.* During the run, watch the project's API logs for PostgREST restarts and the Realtime logs for disconnects. Check that the user docs describe both: the app cannot.
+
+*K-10 and K-11, the JWKS fetch count.* After "Run burst" (`K-10`) and a diagnostics run (`K-11`), count the Vercel JWKS fetches in the mgmt-api logs for the time window of the run (the request ids are in the results). `K-10` allows at most one fetch per throttle interval (10 s) per pod. `K-11` allows none.
+
+*Cases the app cannot run.* Each needs control of mgmt-api, the JWKS URL, a cron or the alerts. Ask a platform on-call, or a staging admin where noted:
+
+- `K-05` (how mgmt-api and the TPA worker cache the JWKS): read their JWKS cache code or config, and confirm in the logs that both refetch on `Cache-Control: max-age`. Today mgmt-api ignores it. JIT and the exchange must behave the same, or be one client.
+- `K-06` (JWKS endpoint unreachable): in staging, block the JWKS URL (an egress rule or a DNS override). Cached keys must keep working up to the agreed limit, then fail. The warning must fire after 1 hour of failed refreshes and the page after 6 hours. The TPA worker keeps its keys after 24 hours and pages: a known deviation until P2 (CTRL-2528, CTRL-2527).
+- `K-08` (rotate across every project): after a rotation in staging, use the Hex dashboard to record when the last project, preview branch and read replica accepted the new key. The time goes into CTRL-2245.
+- `K-09` (out-of-band runbook): follow the runbook of CTRL-2524: force a refresh in mgmt-api and in the TPA rows, and remove a key by hand while the JWKS is unreachable.
+- `K-12` (TPA refresh cron stopped): stop the TPA refresh cron for 1 hour. A page must fire (CTRL-2528).
+- `K-13` and `K-14` (a failing JWKS URL): point the JWKS URL at a stub that returns, in turn, `403` with `x-vercel-mitigated` and an HTML body; `200` with `{"keys":[]}`; `200` with HTML; and `429` with `Retry-After: 120`. Each must count as a failed refresh. Cached keys must stay in use, and the logs must show the status, `x-vercel-id` and `x-vercel-mitigated`. JIT and the exchange must return 503, not 403, once they have no valid copy. After a 429 there must be no retry before 120 s, then retries with a backoff and jitter (CTRL-2527, CTRL-2528).
+- `K-15` (an mgmt-api pod restarts while the JWKS is unreachable): restart a pod while the JWKS is blocked. It must become ready. JIT and the exchange must verify from the last good key set if it is less than 24 hours old, and return 503 if it is older. Other routes must not be affected (CTRL-2527).
 
 ### `checks`
 

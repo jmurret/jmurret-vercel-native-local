@@ -1,7 +1,9 @@
-// X-08 and X-09. Sends bursts of exchange requests, so it runs only from /api/negative-burst: it rate-limits the
+// X-08, X-09 and K-10. Sends bursts of exchange requests (and of JIT requests), so it runs only from /api/negative-burst: it rate-limits the
 // project's own exchange for about a minute.
 const KID_CALLS = 30;
 const KID_PARALLEL = 5;
+const JIT_KID_CALLS = 100;
+const JIT_KID_PARALLEL = 20;
 const WINDOW_WAIT_MS = 65_000;
 const PROJECT_CALLS = 70;
 const PROJECT_PARALLEL = 10;
@@ -27,8 +29,19 @@ async function inBatches(count, parallel, call, stopWhen) {
 //   exchange(params, ref?) -> { status, error_code, ms } (postExchange)
 //   subjectToken -> the default-role resource token
 //   randomRef() -> a ref that is not this project's; randomKidToken(token) -> the token with a random kid
-async function runBurst({ exchange, subjectToken, randomRef, randomKidToken, sleep = defaultSleep, emit = () => {}, now = Date.now, waitMs = WINDOW_WAIT_MS }) {
+//   requestJit(token) -> { status, ms } (requestJitAccess) and jitToken -> the postgres-role token, for K-10 (skipped without them)
+async function runBurst({ exchange, subjectToken, randomRef, randomKidToken, requestJit, jitToken, sleep = defaultSleep, emit = () => {}, now = Date.now, waitMs = WINDOW_WAIT_MS }) {
   const startedAt = now();
+  // K-10: 100 JIT requests with random kid values, 20 at a time. The JIT route is not the exchange, so it does not
+  // count against the exchange limit.
+  let jitKid = { skipped: 'no JIT resource token' };
+  if (requestJit && jitToken) {
+    const jitStart = now();
+    const calls = await inBatches(JIT_KID_CALLS, JIT_KID_PARALLEL, async () => brief(await requestJit(randomKidToken(jitToken))));
+    jitKid = { calls, elapsed_ms: now() - jitStart };
+    emit({ type: 'progress', phase: 'jit_unknown_kid', calls: calls.length });
+  }
+
   // X-09: unknown kid values. The subject keeps its claims, but no key matches its kid.
   const kid = await inBatches(KID_CALLS, KID_PARALLEL, async () => brief(await exchange({ subject_token: randomKidToken(subjectToken) })));
   emit({ type: 'progress', phase: 'unknown_kid', calls: kid.length });
@@ -51,10 +64,11 @@ async function runBurst({ exchange, subjectToken, randomRef, randomKidToken, sle
 
   return {
     started_at: new Date(startedAt).toISOString(),
+    jit_unknown_kid: jitKid,
     unknown_kid: { calls: kid },
     project_limit: { sent: project.length, limit_at: limitedAt < 0 ? null : limitedAt + 1, statuses: tally(project), elapsed_ms: now() - projectStart, first_status: project[0]?.status ?? null },
     ip_limit: { sent: ip.length, limit_at: ipLimitedAt < 0 ? null : ipLimitedAt + 1, max: IP_MAX_CALLS, statuses: tally(ip), elapsed_ms: now() - ipStart },
   };
 }
 
-module.exports = { runBurst, isLimited, KID_CALLS, PROJECT_CALLS, IP_MAX_CALLS, WINDOW_WAIT_MS };
+module.exports = { runBurst, isLimited, JIT_KID_CALLS, KID_CALLS, PROJECT_CALLS, IP_MAX_CALLS, WINDOW_WAIT_MS };

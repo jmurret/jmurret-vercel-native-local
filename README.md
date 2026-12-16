@@ -32,7 +32,7 @@ The dashboard leads with the **test matrix**: 43 rows (`DB-01`…`DB-05`, `API-0
 | `DB-02` | `jit_postgres_login_session` | Same login on the session-mode port 5432 |
 | `DB-03` | `db_read_only_role` | Mints `?role=supabase_read_only_user`; the resource must allow that role (`invalid_role` fails with a hint). Reads succeed, the write fails with `42501` or `25006` |
 | `DB-04` | `jit_prisma_transaction_mode` | Real Prisma 6 client, `pgbouncer=true`. Needs `prisma generate` (runs in `postinstall`) |
-| `DB-05` | `soak_pool_token_refresh` | [`/api/soak`](#get-apisoak) |
+| `DB-05` | `soak_pool_token_refresh` | [`/api/soak`](#post-apisoak-and-get-apisoakrunidrunidfromn) |
 | `API-01` | `api_rest_graphql_rows` | REST and GraphQL rows equal the rows read with the exchanged token. A secretless project has no static `service_role` key, so the exchanged `service_role` JWT is the reference |
 | `API-02` | `api_storage_round_trip` | List, upload, download (same bytes) and delete in the private bucket `vercel-oidc-probe` |
 | `API-03` | `api_storage_s3` | S3 `ListBuckets` with SigV4; needs the legacy anon key in `SUPABASE_ANON_KEY` (warns without it) |
@@ -50,7 +50,7 @@ The dashboard leads with the **test matrix**: 43 rows (`DB-01`…`DB-05`, `API-0
 | `N-03` | `neg_pooler_read_only_as_postgres` | A token minted for `supabase_read_only_user` cannot log in as `postgres` (CTRL-2127) |
 | `N-04` | `jit_postgres_login_no_jit` | Pooler login without `--jit=true`. It warns until CTRL-2151 is done |
 | `N-05` | every `cross_tenant_*` check, including `cross_tenant_exchange` | Needs `CROSS_TENANT_TARGETS`. The exchange of the other tenant must return `invalid_target` |
-| `N-07` | `soak_expired_token_refused` | Runs at the end of [`/api/soak`](#get-apisoak), when the first tokens have expired (a run of 17 minutes or more): pooler, REST, Storage, Realtime and the exchange refuse them. A token with `nbf` in the future cannot be made here |
+| `N-07` | `soak_expired_token_refused` | Runs at the end of [`/api/soak`](#post-apisoak-and-get-apisoakrunidrunidfromn), when the first tokens have expired (a run of 17 minutes or more): pooler, REST, Storage, Realtime and the exchange refuse them. A token with `nbf` in the future cannot be made here |
 | `N-08` | `db_tampered_rejected`, `neg_tampered_refused` | A tampered signature on the Data API, the pooler, Storage, Realtime and the exchange (`invalid_grant`). A staging token on production cannot be made here |
 | `N-09` | `neg_postgres_role_on_apis` | The JIT token (role `postgres`) on REST (401/403), Storage (any 3xx/4xx), and a private Realtime channel join (`CHANNEL_ERROR`; the broadcast endpoint answers 202 before it authorizes, so it cannot show a refusal) |
 | `N-10` | `neg_mgmt_api_outside_jit` | `GET /v1/projects/<ref>/api-keys` with the resource token and with the exchanged token must return 403 (a 401 warns) |
@@ -101,7 +101,7 @@ Procedures:
 
 ### `GET /api/negative-burst`
 
-Handled by [`api/negative-burst.js`](./api/negative-burst.js) (`maxDuration` 300 in `vercel.json`). Press "Run burst (X-08, X-09)" on the dashboard, or `curl -N '<url>/api/negative-burst'`. It streams newline-delimited JSON like `/api/soak`. The run takes about 90 seconds and has three steps:
+Handled by [`api/negative-burst.js`](./api/negative-burst.js) (`maxDuration` 300 in `vercel.json`). Press "Run burst (X-08, X-09)" on the dashboard, or `curl -N '<url>/api/negative-burst'`. It streams newline-delimited JSON (progress lines, then the result). The run takes about 90 seconds and has three steps:
 
 1. `X-09`: 30 exchanges whose subject token has a random `kid` (5 at a time). Each must return `invalid_grant`, with no 5xx and a p95 latency within 3 times the first 5 calls.
 2. It waits 65 seconds, so step 1 does not count against the limit of step 3.
@@ -109,95 +109,25 @@ Handled by [`api/negative-burst.js`](./api/negative-burst.js) (`maxDuration` 300
 
 The run rate-limits the exchange of this project for about a minute, so `TX-01`, `TX-04` and `TX-05` can fail if `/api/diagnostics` runs right after it. The per-address traffic leaves from the shared egress of Vercel, so the limit can also trip because of other traffic. Until the burst runs, `X-08` and `X-09` show "Not run".
 
-### `GET /api/soak`
+### `POST /api/soak` and `GET /api/soak?runId=<runId>&from=<n>`
 
-Handled by [`api/soak.js`](./api/soak.js). It streams newline-delimited JSON for up to 30 minutes (`maxDuration` 1800 in `vercel.json`; the plan must allow it). Press "Run 30-min soak" on the dashboard, or `curl -N '<url>/api/soak?minutes=2'` for a shorter run. A `pg` pool with `password: () => getIntegrationToken(...)` opens a new connection every minute and logs in; when the exchange subject token has about 5 minutes left, the run exchanges it. The last line has the `soak` data and the `soak_pool_token_refresh` and `soak_exchange_near_expiry` checks. A run shorter than the token lifetime warns. At the end of a run of 17 minutes or more (when the first tokens expired at least a minute ago), it sends the first, expired tokens to the pooler, REST, Storage, Realtime and the exchange (`N-07`, `soak_expired_token_refused`). Until the soak runs, `DB-05`, `TX-03` and `N-07` show "Not run".
+The soak runs as a [Vercel Workflow](https://workflow-sdk.dev) ([`workflows/soak.mjs`](./workflows/soak.mjs)), not inside one request, because a function cannot run past 800 s (`maxDuration`) and the soak needs 17 minutes or more. Press "Run 30-min soak" on the dashboard. The dashboard starts a run, polls it every 5 seconds, and keeps the run id in `localStorage`, so closing the tab does not stop the run and a reload resumes it.
 
-## `GET /`
+- `POST /api/soak?minutes=<1..30>` starts a run (default 30) and returns `{ "runId", "minutes" }`. While a run is pending or running, it answers `409` with that run's `runId`.
+- `GET /api/soak?runId=<runId>&from=<n>` returns `{ status, progress, next, result? }`: `progress` are the `{ login, exchange }` records of the legs from index `n` on, and `next` is the `from` of the next poll. `status` is `pending`, `running`, `completed`, `failed` or `cancelled`. `result` (`{ data, checks }`, with the `soak_pool_token_refresh`, `soak_exchange_near_expiry` and `soak_expired_token_refused` checks) is present when the run is `completed`.
 
-Dashboard ([`dashboard.js`](./dashboard.js)) that calls `/api/diagnostics` and `/api/cross-tenant` at the same
-time and lists every check, grouped, colored by status: green = pass, yellow = warning, red = fail, gray = skipped.
-Click a summary pill to show only that status (click it again, or "Overall", to show all); the filter is kept in
-the URL hash (e.g. `/#fail`).
+From a shell, with a deployment behind Deployment Protection:
 
-The cross-tenant probes can take up to 20 seconds. The dashboard shows the `/api/diagnostics` checks when that
-response arrives, with a dashed gray "Loading…" row for the `cross_tenant` group. When `/api/cross-tenant` answers
-(the dashboard sends the saved pooler hints), it replaces the row with the `cross_tenant` checks and updates the
-summary pills. If that call fails, the row shows a warning with the error message.
+```sh
+vercel curl "/api/soak?minutes=18" -- -X POST          # prints {"runId": "wrun_..."}
+vercel curl "/api/soak?runId=wrun_..."                 # poll until "status": "completed"
+```
 
-The `cross_tenant_storage_s3` check needs the region of each target, so it has its own endpoint,
-`/api/cross-tenant-s3`. Until it answers, the dashboard shows the row "Loading… (waiting for target region)".
-The dashboard keeps the target refs of the last `/api/cross-tenant` response and the pooler hosts in
-`localStorage`. If these give a region for every target, the dashboard calls `/api/cross-tenant-s3` at the same
-time as the other endpoints. Otherwise, it waits for `/api/cross-tenant`, takes the region of each target from the
-pooler host that it found, and then calls `/api/cross-tenant-s3`. If the targets in the response have regions that
-the first call did not send, the dashboard calls it again, and the last call gives the row. The S3 check goes in the
-`cross_tenant` group, and the summary pills count it. If the call fails, the row shows a warning with the error message.
+One leg per minute: a step mints a new token through a pooler login (a new connection, a password minted per connection), and when the subject token has about 5 minutes left, exchanges it. At the end of a run of 17 minutes or more (when the first tokens expired at least a minute ago), it sends the first, expired tokens to the pooler, REST, Storage, Realtime and the exchange (`N-07`, `soak_expired_token_refused`). A run shorter than the token lifetime (15 minutes) warns. Until the soak runs, `DB-05`, `TX-03` and `N-07` show "Not run".
 
-## `GET /api/diagnostics`
+The first tokens stay in the run state until the expired-token probes run, and they live 15 minutes. Inspect runs with `npx workflow inspect runs --backend vercel --project <project> --team <team>`.
 
-Handled by [`api/diagnostics.js`](./api/diagnostics.js) (a `(req, res)` handler used by `server.js` locally
-and deployable as a Vercel function). Returns JSON (non-secret) shaped as `{ "data": {...}, "checks": {...} }`. Always HTTP 200.
-The response does not have the `cross_tenant` data or checks. See [`GET /api/cross-tenant`](#get-apicross-tenant).
-
-`data` describes the current auth context:
-
-- `server_credential` – how the server talks to Supabase:
-  - `auth_path: "vercel_oidc_marketplace"` when a Vercel OIDC token is available
-    (`x-vercel-oidc-token` header, falling back to `getVercelOidcToken()` from
-    `@vercel/functions/oidc`). The OIDC token is exchanged for a Marketplace resource token via
-    `POST https://api.vercel.com/v1/integrations/resources/<MARKETPLACE_RESOURCE_ID>/token`,
-    and that resource token is sent to Supabase. Both tokens' headers (`alg`, `kid`) and safe
-    claims are shown under `oidc` and `resource_token`, plus mint errors (status/body) if the
-    exchange fails. This request has no `role` query parameter, so Vercel issues the default role
-    of the resource (`service_role`). Minted tokens are cached by resource and role until a minute
-    before they expire. `apikey` describes
-    the public key sent in the `apikey` header (`SUPABASE_PUBLISHABLE_KEY` /
-    `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` / `SUPABASE_ANON_KEY` / `NEXT_PUBLIC_SUPABASE_ANON_KEY`).
-    `controls` holds two control calls to `whoami_vercel()`: `apikey_only` (no bearer token, should
-    run as `anon`) and `tampered_token` (resource token with a broken signature, should get `401 PGRST301`).
-  - `auth_path: "vercel_integration_keys"` otherwise, showing which env var is used
-    (`SUPABASE_SERVICE_ROLE_KEY` / `SUPABASE_ANON_KEY` / `NEXT_PUBLIC_SUPABASE_ANON_KEY`) and its role.
-- `jit` – just-in-time database access (OIDC path only). The Management API accepts a token only
-  if its role is the same as the requested role. Because of this, the JIT checks use a second
-  resource token, minted with `POST .../token?role=postgres`. `resource_token` shows its header and
-  safe claims, or the mint error. The default-role token is not used for JIT access.
-  `management_api` is `POST <management api>/v1/projects/<ref>/database/jit` (role `postgres`).
-  `management_api_default_role` is the same request with the default-role (`service_role`) token.
-  It is a control: the Management API must reject it, because the token role is not `postgres`.
-  `postgres_login` logs in to the pooler with the JIT token as the password and the startup option
-  `--jit=true`. It uses host `POSTGRES_POOLER_HOST`, port 6543, user `postgres.<SUPABASE_PROJECT_REF>`
-  and database `POSTGRES_DATABASE` (default `postgres`). It does not use `POSTGRES_URL`. OIDC-only
-  resources do not get `POSTGRES_URL`. If `POSTGRES_POOLER_HOST` or `SUPABASE_PROJECT_REF` is not
-  set, the login is not attempted: resync the Supabase integration environment variables in Vercel.
-  `postgres_login_no_jit` is the same login without the option. `direct_login` logs in as `postgres`
-  to `db.<project host>`. It uses the IPv4 address when the host has one (Supabase IPv4 add-on),
-  and the IPv6 address otherwise. See [Enable JIT by hand](#enable-jit-by-hand-temporary).
-- `token_exchange` – the RFC 8693 token exchange (`POST <management api>/v1/projects/<ref>/oauth/token`, `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, `subject_token` = the default-role resource token, no client credentials). It shows the status, `token_type`, `issued_token_type`, `expires_in` and the safe claims and header of the exchanged token, or the OAuth `error` and `error_description`. Never the tokens. Auth admin and Edge Functions with `verify_jwt` on accept only this project-signed JWT, so the next probes use it.
-- `services` (inside `server_credential`, OIDC path only) – calls to other Supabase services. Auth admin and the Edge Function take the exchanged token, Storage takes the resource token: `auth_admin_list_users` (`GET /auth/v1/admin/users?per_page=1`, the call behind `auth.admin.listUsers()`), `storage_list` (`GET /storage/v1/bucket`), `edge_function` (`POST /functions/v1/<name>` with the token) and `edge_function_no_token` (the same call with the apikey and an invalid bearer token; a request with only the apikey is not a control, because the gateway turns a valid publishable key into a JWT). Each result has the status, the gateway version and the timing, never a response body. The function name is `EDGE_FUNCTION_NAME` (default `whoami-vercel`). Deploy the sample function with `supabase functions deploy whoami-vercel`; [`supabase/config.toml`](./supabase/config.toml) sets `verify_jwt = true` for it.
-- `gateway_v2` – the requests of `server_credential` that go through the project api-gateway (`access`,
-  `database_identity` and, on the OIDC path, `controls` and `services`), sent again with the header `sb-forward-traffic: true`.
-  The results have the same form as in `server_credential`. `gateway_versions` has, for each request, the
-  gateway version from the `sb-gateway-version` response header (`v1`, `v2` or `unknown`). See
-  [api-gateway v1 and v2](#api-gateway-v1-and-v2).
-- `environment.supabase_url` – whether `SUPABASE_URL` is set and valid, and the project ref when the
-  host is `<ref>.supabase.co`.
-- `end_user` – when an `Authorization: Bearer <supabase-jwt>` header is sent, the validated user
-  (id, email, role, providers) and token claims.
-- `access` – for each identity, whether known tables (`countries`) can be read, with row counts.
-- `database_identity` – for each identity, the result of the `public.whoami_vercel()` RPC
-  (`supabase/migrations/20261118214000_add-whoami_vercel.sql`), i.e. how Supabase resolved the token on the
-  database side: `current_user` (the Postgres role PostgREST switched to), `auth.role()`,
-  `auth.uid()`, safe `request.jwt.claims`, whether the role bypasses RLS, and per-table
-  RLS/privilege info for the `public` schema. You can also call it directly:
-  `select public.whoami_vercel();` in SQL, or `POST /rest/v1/rpc/whoami_vercel` with your token.
-
-Raw tokens, keys and signatures are never returned. Claims are decoded for display only; Supabase
-makes the actual access decisions.
-
-Set `MARKETPLACE_RESOURCE_ID` to the Supabase Marketplace resource ID. Don't send the raw Vercel
-OIDC token to Supabase directly — Supabase doesn't trust Vercel's signing keys and rejects it
-with `PGRST301` ("No suitable key or wrong key type").
+A preview deployment runs in the `preview` environment, and the Supabase side rejects its tokens (`Vercel OIDC token environment not allowed`), so run the soak on a production-target deployment.
 
 ### `checks`
 

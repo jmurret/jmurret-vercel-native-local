@@ -23,62 +23,113 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 //   poolParams -> host, port, user, database for the pooler
 //   expiredProbes({ jitToken, subjectToken }) (N-07) -> results of sending the first (expired) tokens to every surface.
 //     It runs after the loop, only when both first tokens expired more than EXPIRED_AFTER_S ago.
+//
+// runSoak is built from the pieces below (startSoak, loginOnce, exchangeWhenDue, expiredIfDue, soakResult) so that a
+// Vercel Workflow can run the same logic one leg per step (workflows/soak.mjs).
+
+const makePool = ({ poolParams, createPool, password }) => (createPool ?? ((pw) => new Pool({
+  ...poolParams, password: pw, options: '--jit=true', ssl: { rejectUnauthorized: false },
+  max: 2, idleTimeoutMillis: 1000, connectionTimeoutMillis: 10_000,
+})))(password);
+
+// Mints the first tokens. The subject (default role) is only needed to probe it as an expired token later (N-07).
+async function startSoak({ getToken, role = 'postgres', withSubject = false, now = Date.now }) {
+  const startedAt = now();
+  const firstToken = await getToken(role);
+  const firstSubject = withSubject ? await getToken(undefined) : null;
+  return { startedAt, firstToken, firstExp: expOf(firstToken), firstSubject, firstSubjectExp: firstSubject ? expOf(firstSubject) : null };
+}
+
+// One login through a pool that mints its password per connection. Never throws: a failed login is a result.
+async function loginOnce({ getToken, role = 'postgres', poolParams, createPool, pool, tokenExp, atS, firstExp, now = Date.now }) {
+  let ownPool = null;
+  let loginTokenExp = firstExp;
+  if (!pool) {
+    ownPool = makePool({
+      poolParams, createPool,
+      password: async () => {
+        const token = await getToken(role);
+        loginTokenExp = expOf(token);
+        return token;
+      },
+    });
+    ownPool.on?.('error', () => {});
+  }
+  const exp = () => (pool ? tokenExp() : loginTokenExp);
+  const afterFirstExpiry = () => firstExp !== null && now() / 1000 > firstExp;
+  try {
+    const { rows } = await (pool ?? ownPool).query('select current_user');
+    return { at_s: atS, ok: true, current_user: rows[0].current_user, token_exp: exp(), after_first_expiry: afterFirstExpiry() };
+  } catch (err) {
+    return { at_s: atS, ok: false, error: String(err.message).slice(0, 200), code: err.code ?? null, token_exp: exp(), after_first_expiry: afterFirstExpiry() };
+  } finally {
+    await ownPool?.end().catch(() => {});
+  }
+}
+
+// TX-03: exchanges the subject token once it has WINDOW_MIN_S to WINDOW_MAX_S left. Returns null outside the window.
+async function exchangeWhenDue({ getToken, exchange, atS, now = Date.now }) {
+  const subject = await getToken(undefined);
+  const remaining = (expOf(subject) ?? 0) - now() / 1000;
+  if (remaining < WINDOW_MIN_S || remaining > WINDOW_MAX_S) return null;
+  const x = await exchange(subject);
+  return { at_s: atS, subject_remaining_s: Math.round(remaining), status: x.info?.status ?? null, expires_in: x.info?.expires_in ?? null, ...(x.info?.error && { error: x.info.error }) };
+}
+
+// N-07: sends the first tokens to every surface, but only once both expired more than EXPIRED_AFTER_S ago.
+async function expiredIfDue({ expiredProbes, first, now = Date.now }) {
+  const nowS = now() / 1000;
+  if (!expiredProbes || first.firstExp === null || first.firstSubjectExp === null) return null;
+  if (nowS <= Math.max(first.firstExp, first.firstSubjectExp) + EXPIRED_AFTER_S) return null;
+  return expiredProbes({ jitToken: first.firstToken, subjectToken: first.firstSubject });
+}
+
+const soakResult = ({ first, logins, exchanged, expired, intervalMs, now = Date.now }) => ({
+  started_at: new Date(first.startedAt).toISOString(),
+  duration_s: Math.round((now() - first.startedAt) / 1000),
+  interval_s: intervalMs / 1000,
+  first_token_exp: first.firstExp,
+  logins,
+  exchange: exchanged,
+  expired,
+});
+
 async function runSoak({
   getToken, exchange, poolParams, durationMs = 30 * 60_000, intervalMs = 60_000, role = 'postgres',
   now = Date.now, sleep = defaultSleep, emit = () => {}, createPool, expiredProbes,
 }) {
-  const make = createPool ?? ((password) => new Pool({
-    ...poolParams, password, options: '--jit=true', ssl: { rejectUnauthorized: false },
-    max: 2, idleTimeoutMillis: 1000, connectionTimeoutMillis: 10_000,
-  }));
-  const startedAt = now();
-  const firstToken = await getToken(role);
-  const firstExp = expOf(firstToken);
-  const firstSubject = expiredProbes ? await getToken(undefined) : null;
-  const firstSubjectExp = firstSubject ? expOf(firstSubject) : null;
-  let loginTokenExp = firstExp;
-  const pool = make(async () => {
-    const token = await getToken(role);
-    loginTokenExp = expOf(token);
-    return token;
+  const first = await startSoak({ getToken, role, withSubject: !!expiredProbes, now });
+  let loginTokenExp = first.firstExp;
+  const pool = makePool({
+    poolParams, createPool,
+    password: async () => {
+      const token = await getToken(role);
+      loginTokenExp = expOf(token);
+      return token;
+    },
   });
   pool.on?.('error', () => {});
   const logins = [];
   let exchanged = null;
   try {
     for (;;) {
-      const at = Math.round((now() - startedAt) / 1000);
+      const atS = Math.round((now() - first.startedAt) / 1000);
       if (!exchanged) {
-        const subject = await getToken(undefined);
-        const remaining = (expOf(subject) ?? 0) - now() / 1000;
-        if (remaining >= WINDOW_MIN_S && remaining <= WINDOW_MAX_S) {
-          const x = await exchange(subject);
-          exchanged = { at_s: at, subject_remaining_s: Math.round(remaining), status: x.info?.status ?? null, expires_in: x.info?.expires_in ?? null, ...(x.info?.error && { error: x.info.error }) };
-          emit({ type: 'progress', exchange: exchanged });
-        }
+        exchanged = await exchangeWhenDue({ getToken, exchange, atS, now });
+        if (exchanged) emit({ type: 'progress', exchange: exchanged });
       }
-      let login;
-      try {
-        const { rows } = await pool.query('select current_user');
-        login = { at_s: at, ok: true, current_user: rows[0].current_user, token_exp: loginTokenExp, after_first_expiry: firstExp !== null && now() / 1000 > firstExp };
-      } catch (err) {
-        login = { at_s: at, ok: false, error: String(err.message).slice(0, 200), code: err.code ?? null, token_exp: loginTokenExp, after_first_expiry: firstExp !== null && now() / 1000 > firstExp };
-      }
+      const login = await loginOnce({ pool, tokenExp: () => loginTokenExp, atS, firstExp: first.firstExp, now });
       logins.push(login);
       emit({ type: 'progress', login });
-      if (now() - startedAt + intervalMs > durationMs) break;
+      if (now() - first.startedAt + intervalMs > durationMs) break;
       await sleep(intervalMs);
     }
   } finally {
     await pool.end().catch(() => {});
   }
-  let expired = null;
-  const nowS = now() / 1000;
-  if (expiredProbes && firstExp !== null && firstSubjectExp !== null && nowS > Math.max(firstExp, firstSubjectExp) + EXPIRED_AFTER_S) {
-    expired = await expiredProbes({ jitToken: firstToken, subjectToken: firstSubject });
-    emit({ type: 'progress', expired: true });
-  }
-  return { started_at: new Date(startedAt).toISOString(), duration_s: Math.round((now() - startedAt) / 1000), interval_s: intervalMs / 1000, first_token_exp: firstExp, logins, exchange: exchanged, expired };
+  const expired = await expiredIfDue({ expiredProbes, first, now });
+  if (expired) emit({ type: 'progress', expired: true });
+  return soakResult({ first, logins, exchanged, expired, intervalMs, now });
 }
 
-module.exports = { runSoak, expOf, WINDOW_MIN_S, WINDOW_MAX_S, EXPIRED_AFTER_S };
+module.exports = { runSoak, startSoak, loginOnce, exchangeWhenDue, expiredIfDue, soakResult, expOf, WINDOW_MIN_S, WINDOW_MAX_S, EXPIRED_AFTER_S };

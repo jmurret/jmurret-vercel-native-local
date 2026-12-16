@@ -2,7 +2,7 @@ const { runChecks } = require('../checks');
 const { runBurst } = require('../burst');
 const { postExchange, randomRef, randomKidToken, resolveServerCredential } = require('../diagnostics-core');
 
-// X-08 and X-09. Streams newline-delimited JSON like /api/soak: {type: "progress", ...} lines, then
+// X-08 and X-09. Streams newline-delimited JSON: {type: "progress", ...} lines, then
 // {type: "result", data, checks} or {type: "error"}. The run takes about 90 seconds and rate-limits the exchange of
 // this project for about a minute (vercel.json sets maxDuration 300). Per-IP traffic leaves from Vercel's shared egress.
 module.exports = async function handler(req, res) {

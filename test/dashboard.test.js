@@ -39,6 +39,9 @@ function loadDashboard(storage = {}) {
     setItem: (k, v) => {
       store[k] = v;
     },
+    removeItem: (k) => {
+      delete store[k];
+    },
   };
   const document = { createElement: fakeNode, getElementById: (id) => (nodes[id] ??= fakeNode()), querySelectorAll: () => [] };
   const run = new Function('document', 'localStorage', 'fetch', 'location', 'history', 'window', `${SCRIPT}\nreturn { get results() { return results; } };`);
@@ -129,4 +132,30 @@ test('a matrix row takes its status from the checks that name it; unmapped check
   assert.match(byId['TX-07c'].className, /manual$/);
   const supporting = nodes.checks.children.find((c) => c && c.children && c.children.some((k) => k && k.textContent === 'Supporting checks'));
   assert.ok(supporting, 'supporting checks section');
+});
+
+const SOAK_RESULT = { data: { soak: { logins: [] } }, checks: { results: [check('soak_pool_token_refresh', 'pass')] } };
+
+test('dashboard: a saved soak run is resumed on load, and its result replaces the soak checks', async () => {
+  const { page, store, urls, respond, nodes } = loadDashboard({ soakRunId: 'wrun_1' });
+  assert.ok(urls().some((u) => u.startsWith('/api/soak?runId=wrun_1&from=0')));
+  await respond('/api/diagnostics', DIAGNOSTICS);
+  await respond('/api/soak?runId=wrun_1', ok({ status: 'completed', progress: [], next: 0, result: SOAK_RESULT }));
+  assert.equal(nodes['soak-progress'].textContent, 'Soak finished.');
+  assert.equal(store.soakRunId, undefined, 'the saved run id is cleared');
+  assert.ok(page.results.some((r) => r.id === 'soak_pool_token_refresh'));
+});
+
+test('dashboard: a failed soak run is reported and forgotten', async () => {
+  const { store, respond, nodes } = loadDashboard({ soakRunId: 'wrun_2' });
+  await respond('/api/soak?runId=wrun_2', ok({ status: 'failed', error: 'boom', progress: [], next: 0 }));
+  assert.equal(nodes['soak-progress'].textContent, 'Soak failed: the run failed: boom');
+  assert.equal(store.soakRunId, undefined);
+});
+
+test('dashboard: a run the server does not know is reported and forgotten', async () => {
+  const { store, respond, nodes } = loadDashboard({ soakRunId: 'wrun_3' });
+  await respond('/api/soak?runId=wrun_3', { ok: false, status: 404, json: async () => ({ error: 'Unknown run' }) });
+  assert.match(nodes['soak-progress'].textContent, /^Soak failed: the run is unknown to the server/);
+  assert.equal(store.soakRunId, undefined);
 });

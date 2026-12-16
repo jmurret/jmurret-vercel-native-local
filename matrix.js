@@ -25,7 +25,7 @@ const CATALOG = [
   { id: 'N-05', test: "Project A's token against project B on Postgres, Data API, Storage, Realtime and the exchange", expected: 'Every surface refuses; the exchange returns invalid_target' },
   { id: 'N-07', test: 'Expired token on Postgres, the Data API, Storage, Realtime and the exchange (after the 30-minute soak)', expected: 'Refused on every surface', soak: true },
   { id: 'N-08', test: 'Token with a tampered signature on Postgres, Storage, Realtime and the exchange', expected: 'Refused on every surface; the exchange returns invalid_grant' },
-  { id: 'N-09', test: 'Data API, Storage or Realtime with a token whose role is postgres', expected: 'Refused: these accept only service_role' },
+  { id: 'N-09', test: 'Data API, Storage or Realtime with a token whose role is postgres', expected: 'Refused: the token\'s role cannot be assumed (REST, Storage), and Realtime refuses the private channel join' },
   { id: 'N-10', test: 'Management API call outside JIT with the resource token, then with the exchanged token', expected: '403 for both' },
   { id: 'X-02', test: 'Exchange with a wrong grant_type, subject_token_type or requested_token_type', expected: '4xx with unsupported_grant_type, unsupported_token_type or invalid_request; error_description holds no internal detail' },
   { id: 'X-03', test: 'Exchange whose audience differs from the path ref', expected: 'invalid_target' },

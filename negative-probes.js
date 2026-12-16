@@ -1,3 +1,4 @@
+const { randomBytes } = require('node:crypto');
 const { callService } = require('./service-probes');
 
 // The negative matrix rows (N-01, N-03, N-08 to N-10, X-02 to X-05, X-07): every request here must be refused.
@@ -8,6 +9,9 @@ const REST = { method: 'GET', path: '/rest/v1/countries?select=*&limit=1' };
 const STORAGE = { method: 'GET', path: '/storage/v1/bucket' };
 const REALTIME = { method: 'POST', path: '/realtime/v1/api/broadcast', body: { messages: [{ topic: 'negative-probe', event: 'probe', payload: {}, private: true }] } };
 const API_REQUESTS = { rest: REST, storage: STORAGE, realtime: REALTIME };
+const REALTIME_JOIN_TIMEOUT_MS = 8000;
+const REALTIME_OUTCOMES = ['SUBSCRIBED', 'CHANNEL_ERROR', 'TIMED_OUT'];
+const defaultCreateClient = (...a) => require('@supabase/supabase-js').createClient(...a);
 
 const redact = (text, secrets) => secrets.filter(Boolean).reduce((out, secret) => out.split(secret).join('<redacted>'), String(text));
 
@@ -31,6 +35,34 @@ async function callApis({ baseUrl, apikey, fetchImpl }, token, names = Object.ke
     })
   );
   return Object.fromEntries(entries);
+}
+
+// The broadcast endpoint answers 202 before it authorizes a private message, so an HTTP status cannot show a refusal.
+// Joining a private channel over the websocket does: SUBSCRIBED means accepted, CHANNEL_ERROR means refused.
+async function joinPrivateChannel({ baseUrl, apikey, createClientImpl = defaultCreateClient, realtimeTimeoutMs = REALTIME_JOIN_TIMEOUT_MS }, token) {
+  const started = Date.now();
+  const secrets = [token, apikey];
+  let client;
+  try {
+    client = createClientImpl(baseUrl, apikey, { auth: { persistSession: false, autoRefreshToken: false }, realtime: { transport: globalThis.WebSocket } });
+    await client.realtime.setAuth(token);
+    const outcome = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve({ status: 'TIMED_OUT', error: `no answer within ${realtimeTimeoutMs} ms` }), realtimeTimeoutMs);
+      client.channel(`negative-probe-${randomBytes(6).toString('hex')}`, { config: { private: true } }).subscribe((status, err) => {
+        if (!REALTIME_OUTCOMES.includes(status)) return;
+        clearTimeout(timer);
+        resolve({ status, ...(err?.message && { error: redact(err.message, secrets).slice(0, MAX_ERROR_CHARS) }) });
+      });
+    });
+    return { ...outcome, ms: Date.now() - started };
+  } catch (err) {
+    return { status: null, error: redact(err.message, secrets).slice(0, MAX_ERROR_CHARS), ms: Date.now() - started };
+  } finally {
+    try {
+      await client?.removeAllChannels?.();
+      client?.realtime?.disconnect?.();
+    } catch {}
+  }
 }
 
 const keepLogin = (r, secrets) =>
@@ -71,10 +103,10 @@ const NO_EXCHANGED = 'no exchanged token';
 // tamper(token), randomRef() and mgmt (the Management API URL) come from diagnostics-core.
 async function runNegativeProbes({
   baseUrl, ref, mgmt, apikey, oidcToken, resourceToken, jitToken, readOnlyToken, exchangedToken,
-  fetchImpl = (...a) => fetch(...a), login, exchange, tamper, randomRef, jitRole = 'postgres',
+  fetchImpl = (...a) => fetch(...a), createClientImpl, realtimeTimeoutMs, login, exchange, tamper, randomRef, jitRole = 'postgres',
 }) {
   if (!resourceToken) return { skipped: 'no resource token' };
-  const deps = { baseUrl, apikey, fetchImpl };
+  const deps = { baseUrl, apikey, fetchImpl, createClientImpl, realtimeTimeoutMs };
   const secrets = [resourceToken, jitToken, readOnlyToken, exchangedToken, oidcToken];
   const log = async (token, role) => keepLogin(await login(token, role), secrets);
   const ex = async (params, forRef) => {
@@ -94,7 +126,10 @@ async function runNegativeProbes({
     skipUnless(readOnlyToken, NO_READ_ONLY, () => log(readOnlyToken, jitRole)),
     skipUnless(jitToken, NO_JIT, () => log(tamper(jitToken), jitRole)),
     callApis(deps, tamper(resourceToken), ['storage', 'realtime']),
-    skipUnless(jitToken, NO_JIT, () => callApis(deps, jitToken)),
+    skipUnless(jitToken, NO_JIT, async () => ({
+      ...(await callApis(deps, jitToken, ['rest', 'storage'])),
+      realtime: await joinPrivateChannel(deps, jitToken),
+    })),
     mgmtGet(mgmt, `/v1/projects/${ref}/api-keys`, resourceToken, fetchImpl),
     skipUnless(exchangedToken, NO_EXCHANGED, () => mgmtGet(mgmt, `/v1/projects/${ref}/api-keys`, exchangedToken, fetchImpl)),
     ex({ subject_token: resourceToken, grant_type: 'urn:negative-probe:grant-type' }),

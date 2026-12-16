@@ -19,7 +19,7 @@ function good() {
   return {
     pooler: { default_role: AUTH_FAILED, read_only_as_postgres: AUTH_FAILED, tampered: AUTH_FAILED },
     tampered: { storage: http(401), realtime: http(401), exchange: ex(400, 'invalid_grant') },
-    postgres_role_apis: { rest: http(401), storage: http(400), realtime: http(401) },
+    postgres_role_apis: { rest: http(401), storage: http(400), realtime: { status: 'CHANNEL_ERROR', error: 'Unauthorized', ms: 5 } },
     mgmt_outside_jit: { resource: http(403), exchanged: http(403) },
     exchange: {
       bad_grant_type: ex(400, 'unsupported_grant_type'),
@@ -105,6 +105,11 @@ test('N-09 REST must be 401 or 403; a 5xx is inconclusive; a skipped JIT token s
   assert.equal((await run('neg_postgres_role_on_apis', patch('postgres_role_apis.storage', http(502)))).status, 'warn');
   assert.equal((await run('neg_postgres_role_on_apis', patch('postgres_role_apis.rest', http(404)))).status, 'warn');
   assert.equal((await run('neg_postgres_role_on_apis', patch('postgres_role_apis', { skipped: 'no JIT resource token' }))).status, 'skip');
+});
+
+test('N-09 Realtime is judged by the private channel join, not an HTTP status', async () => {
+  assert.equal((await run('neg_postgres_role_on_apis', patch('postgres_role_apis.realtime', { status: 'SUBSCRIBED', ms: 5 }))).status, 'fail');
+  assert.equal((await run('neg_postgres_role_on_apis', patch('postgres_role_apis.realtime', { status: 'TIMED_OUT', ms: 5 }))).status, 'warn');
 });
 
 test('N-10 needs 403 from both tokens: 401 warns, 2xx fails', async () => {

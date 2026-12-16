@@ -662,6 +662,15 @@ function httpVerdict(r, statuses) {
   return ok ? verdict('rejected') : verdict('inconclusive', `HTTP ${r.status}, expected ${statuses === 'any' ? 'a 3xx or 4xx' : statuses.join(' or ')}`);
 }
 
+// A private channel join over the websocket: SUBSCRIBED is accepted, CHANNEL_ERROR is a refusal, anything else proves nothing.
+function realtimeJoinVerdict(r) {
+  if (!r) return verdict('skipped', 'not run');
+  if (r.skipped) return verdict('skipped', r.skipped);
+  if (r.status === 'SUBSCRIBED') return verdict('accepted');
+  if (r.status === 'CHANNEL_ERROR') return verdict('rejected');
+  return verdict('inconclusive', `no answer${r.error ? `: ${r.error}` : ''}`);
+}
+
 function loginVerdict(r) {
   if (!r) return verdict('skipped', 'not run');
   if (r.skipped) return verdict('skipped', r.skipped);
@@ -774,10 +783,10 @@ const NEGATIVE_CHECKS = [
       const a = c.negative.postgres_role_apis;
       if (!a) return skip('The JIT token was not minted.');
       if (a.skipped) return skip(a.skipped);
-      return refusalResult('REST 401 or 403; Storage and Realtime 3xx or 4xx', [
+      return refusalResult('REST 401 or 403; Storage 3xx or 4xx; Realtime private channel join refused (CHANNEL_ERROR)', [
         { label: 'REST', v: httpVerdict(a.rest, [401, 403]), r: a.rest },
         { label: 'Storage', v: httpVerdict(a.storage, 'any'), r: a.storage },
-        { label: 'Realtime', v: httpVerdict(a.realtime, 'any'), r: a.realtime },
+        { label: 'Realtime', v: realtimeJoinVerdict(a.realtime), r: a.realtime },
       ], null, `accepted a ${JIT_ROLE} token`);
     },
   },

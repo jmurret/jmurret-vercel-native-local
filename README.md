@@ -52,7 +52,7 @@ The dashboard leads with the **test matrix**: 43 rows (`DB-01`…`DB-05`, `API-0
 | `N-05` | every `cross_tenant_*` check, including `cross_tenant_exchange` | Needs `CROSS_TENANT_TARGETS`. The exchange of the other tenant must return `invalid_target` |
 | `N-07` | `soak_expired_token_refused` | Runs at the end of [`/api/soak`](#get-apisoak), when the first tokens have expired (a run of 17 minutes or more): pooler, REST, Storage, Realtime and the exchange refuse them. A token with `nbf` in the future cannot be made here |
 | `N-08` | `db_tampered_rejected`, `neg_tampered_refused` | A tampered signature on the Data API, the pooler, Storage, Realtime and the exchange (`invalid_grant`). A staging token on production cannot be made here |
-| `N-09` | `neg_postgres_role_on_apis` | The JIT token (role `postgres`) on REST (401/403), Storage and Realtime (any 3xx/4xx) |
+| `N-09` | `neg_postgres_role_on_apis` | The JIT token (role `postgres`) on REST (401/403), Storage (any 3xx/4xx), and a private Realtime channel join (`CHANNEL_ERROR`; the broadcast endpoint answers 202 before it authorizes, so it cannot show a refusal) |
 | `N-10` | `neg_mgmt_api_outside_jit` | `GET /v1/projects/<ref>/api-keys` with the resource token and with the exchanged token must return 403 (a 401 warns) |
 | `X-02` | `exchange_bad_params` | A wrong `grant_type`, `subject_token_type` or `requested_token_type` returns `unsupported_grant_type`, `unsupported_token_type` or `invalid_request`; `error_description` has no stack frame, path, SQL or network error, and is at most 300 characters |
 | `X-03` | `exchange_audience_mismatch` | A random `audience` returns `invalid_target` |

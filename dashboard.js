@@ -62,8 +62,10 @@ module.exports = `<!DOCTYPE html>
     <span class="meta" id="meta"></span>
     <button type="button" id="soak">Run 30-min soak</button>
     <span class="meta" id="soak-progress"></span>
-    <button type="button" id="burst">Run burst (X-08, X-09)</button>
+    <button type="button" id="burst">Run burst (X-08, X-09, K-10)</button>
     <span class="meta" id="burst-progress"></span>
+    <button type="button" id="rotation">Watch rotation (K-01 to K-04, K-07)</button>
+    <span class="meta" id="rotation-progress"></span>
   </header>
   <main id="checks"><p class="meta">Loading…</p></main>
   <details id="fingerprints" hidden>
@@ -92,6 +94,7 @@ module.exports = `<!DOCTYPE html>
     let crossTenantResults = [CROSS_TENANT_PLACEHOLDER];
     let soakResults = null;
     let burstResults = null;
+    let rotationResults = null;
     let networking = null;
     let s3Results = [S3_PLACEHOLDER];
     const raw = { diagnostics: null, cross_tenant: null, cross_tenant_s3: null };
@@ -126,6 +129,7 @@ module.exports = `<!DOCTYPE html>
 
     const SOAK_NOTE = 'Not run: start the 30-minute soak.';
     const BURST_NOTE = 'Not run: press "Run burst". It rate-limits the exchange of this project for about a minute.';
+    const ROTATION_NOTE = 'Not run: press "Watch rotation", then rotate the signing key in Vercel (steps in the README).';
 
     // One entry per row of the test matrix, in catalog order, from the results of every endpoint.
     function matrixRows() {
@@ -136,7 +140,7 @@ module.exports = `<!DOCTYPE html>
         const detail = worst && worst.detail
           ? worst.detail
           : !checks.length && status !== 'pending'
-            ? row.manual ? 'Manual: ask Networking for the v1/v2 dry-run diffs for our test project refs, with the requests listed below.' : row.soak ? SOAK_NOTE : row.burst ? BURST_NOTE : 'No check has run for this row.'
+            ? row.manual ? 'Manual: ask Networking for the v1/v2 dry-run diffs for our test project refs, with the requests listed below.' : row.soak ? SOAK_NOTE : row.burst ? BURST_NOTE : row.rotation ? ROTATION_NOTE : 'No check has run for this row.'
             : null;
         return { ...row, status, checks, detail };
       });
@@ -288,8 +292,8 @@ module.exports = `<!DOCTYPE html>
     }
 
     function update() {
-      const diagnostics = (diagnosticsResults || []).filter((r) => !(soakResults && r.group === 'soak') && !(burstResults && r.group === 'burst'));
-      results = [...diagnostics, ...crossTenantGroup(), ...(soakResults || []), ...(burstResults || [])];
+      const diagnostics = (diagnosticsResults || []).filter((r) => !(soakResults && r.group === 'soak') && !(burstResults && r.group === 'burst') && !(rotationResults && r.group === 'rotation'));
+      results = [...diagnostics, ...crossTenantGroup(), ...(soakResults || []), ...(burstResults || []), ...(rotationResults || [])];
       renderSummary();
       render();
     }
@@ -395,36 +399,39 @@ module.exports = `<!DOCTYPE html>
       }
     }
 
-    // The soak is a Vercel Workflow: POST /api/soak starts a run, GET /api/soak?runId=<runId> reports it. The run lives on the
-    // server, so closing the tab does not stop it. The run id is kept in localStorage; a reload resumes polling.
+    // The soak and the rotation watcher are Vercel Workflows: POST starts a run, GET ?runId=<runId> reports it. A run lives on
+    // the server, so closing the tab does not stop it. The run id is kept in localStorage; a reload resumes polling.
     const SOAK_RUN_KEY = 'soakRunId';
+    const ROTATION_RUN_KEY = 'rotationRunId';
     const SOAK_POLL_MS = 5000;
+    const ROTATION_POLL_MS = 10000;
     const SOAK_MAX_MISSES = 12;
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-    async function runSoak() {
-      const button = document.getElementById('soak');
-      const progress = document.getElementById('soak-progress');
+    // describe(records) -> the progress text. onDone(result) stores the results.
+    async function followRun({ key, url, buttonId, progressId, label, pollMs, describe, onDone }) {
+      const button = document.getElementById(buttonId);
+      const progress = document.getElementById(progressId);
       button.disabled = true;
       try {
-        let runId = localStorage.getItem(SOAK_RUN_KEY);
+        let runId = localStorage.getItem(key);
         if (!runId) {
-          progress.textContent = 'Soak starting…';
-          const res = await fetch('/api/soak', { method: 'POST', cache: 'no-store' });
+          progress.textContent = label + ' starting…';
+          const res = await fetch(url, { method: 'POST', cache: 'no-store' });
           const started = await res.json();
           if (!res.ok && res.status !== 409) throw new Error(started.error || 'HTTP ' + res.status);
           runId = started.runId; // 409: a run is already in progress, follow it
-          localStorage.setItem(SOAK_RUN_KEY, runId);
+          localStorage.setItem(key, runId);
         }
         let misses = 0;
         let from = 0;
-        const legs = [];
+        const records = [];
         for (;;) {
           let body;
           try {
-            const res = await fetch('/api/soak?runId=' + encodeURIComponent(runId) + '&from=' + from, { cache: 'no-store' });
+            const res = await fetch(url + '?runId=' + encodeURIComponent(runId) + '&from=' + from, { cache: 'no-store' });
             if (res.status === 404) {
-              localStorage.removeItem(SOAK_RUN_KEY);
+              localStorage.removeItem(key);
               throw Object.assign(new Error('the run is unknown to the server'), { final: true });
             }
             if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -433,33 +440,61 @@ module.exports = `<!DOCTYPE html>
           } catch (err) {
             misses += 1;
             if (err.final || misses >= SOAK_MAX_MISSES) throw new Error(err.final ? err.message : 'lost contact with the run (' + err.message + '); reload to resume');
-            await wait(SOAK_POLL_MS);
+            await wait(pollMs);
             continue;
           }
           if (body.status === 'completed') {
-            localStorage.removeItem(SOAK_RUN_KEY);
-            raw.soak = body.result.data;
-            soakResults = body.result.checks.results;
-            progress.textContent = 'Soak finished.';
+            localStorage.removeItem(key);
+            onDone(body.result);
+            progress.textContent = label + ' finished.';
             update();
             return;
           }
           if (body.status === 'failed' || body.status === 'cancelled') {
-            localStorage.removeItem(SOAK_RUN_KEY);
+            localStorage.removeItem(key);
             throw new Error('the run ' + body.status + (body.error ? ': ' + body.error : ''));
           }
-          legs.push(...body.progress);
+          records.push(...body.progress);
           from = body.next;
-          const last = legs.length ? legs[legs.length - 1].login : null;
-          const exchanged = legs.some((leg) => leg.exchange);
-          progress.textContent = 'Soak: ' + legs.length + ' logins' + (last ? ', last at ' + last.at_s + ' s' + (last.ok ? '' : ' (failed)') : '') + (exchanged ? ', exchanged' : '');
-          await wait(SOAK_POLL_MS);
+          progress.textContent = describe(records);
+          await wait(pollMs);
         }
       } catch (err) {
-        progress.textContent = 'Soak failed: ' + err.message;
+        progress.textContent = label + ' failed: ' + err.message;
       } finally {
         button.disabled = false;
       }
+    }
+
+    function runSoak() {
+      return followRun({
+        key: SOAK_RUN_KEY, url: '/api/soak', buttonId: 'soak', progressId: 'soak-progress', label: 'Soak', pollMs: SOAK_POLL_MS,
+        describe: (legs) => {
+          const last = legs.length ? legs[legs.length - 1].login : null;
+          const exchanged = legs.some((leg) => leg.exchange);
+          return 'Soak: ' + legs.length + ' logins' + (last ? ', last at ' + last.at_s + ' s' + (last.ok ? '' : ' (failed)') : '') + (exchanged ? ', exchanged' : '');
+        },
+        onDone: (result) => { raw.soak = result.data; soakResults = result.checks.results; },
+      });
+    }
+
+    // One record per leg: the phase, the kid Vercel signs with, the kids in the JWKS and the events seen so far.
+    function describeRotation(legs) {
+      if (!legs.length) return 'Watch: waiting for the first check…';
+      const last = legs[legs.length - 1];
+      const e = last.events;
+      const events = [['published', e.published_at_s], ['signing', e.activated_at_s], ['removed', e.removed_at_s]]
+        .filter((pair) => pair[1] !== null).map((pair) => pair[0] + ' +' + pair[1] + ' s');
+      return 'Watch: ' + legs.length + ' checks, phase ' + last.phase + ', signing kid ' + (last.signing_kid || '?') +
+        ', JWKS [' + last.jwks_kids.join(', ') + ']' + (events.length ? ', ' + events.join(', ') : '');
+    }
+
+    function runRotation() {
+      return followRun({
+        key: ROTATION_RUN_KEY, url: '/api/rotation', buttonId: 'rotation', progressId: 'rotation-progress', label: 'Watch', pollMs: ROTATION_POLL_MS,
+        describe: describeRotation,
+        onDone: (result) => { raw.rotation = result.data.rotation; rotationResults = result.checks.results; },
+      });
     }
 
     function runBurst() {
@@ -475,6 +510,8 @@ module.exports = `<!DOCTYPE html>
     document.getElementById('soak').addEventListener('click', runSoak);
     if (localStorage.getItem(SOAK_RUN_KEY)) runSoak();
     document.getElementById('burst').addEventListener('click', runBurst);
+    document.getElementById('rotation').addEventListener('click', runRotation);
+    if (localStorage.getItem(ROTATION_RUN_KEY)) runRotation();
 
     function load() {
       loadDiagnostics();

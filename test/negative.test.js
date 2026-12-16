@@ -198,3 +198,87 @@ test('runNegativeProbes skips the probes whose token was not minted', async () =
   assert.deepEqual((await runNegativeProbes({ resourceToken: null })), { skipped: 'no resource token' });
   assert.equal(p.seen.exchange.length, 0);
 });
+
+// ---- K-11: crafted tokens with an unknown kid ----
+const { craftToken } = require('../diagnostics-core');
+const crafted = (jit = http(403), exchange = ex(400, 'invalid_grant')) => ({ jit, exchange });
+const goodCrafted = () => ({ hs256: crafted(), wrong_iss: crafted(), past_exp: crafted() });
+const withCrafted = (value) => ({ ...good(), crafted: value });
+
+test('K-11 neg_crafted_unknown_kid passes when every variant is refused and serves K-11', async () => {
+  const r = await run('neg_crafted_unknown_kid', withCrafted(goodCrafted()));
+  assert.equal(r.status, 'pass', r.detail);
+  assert.deepEqual(r.matrix, ['K-11']);
+  assert.match(r.detail, /mgmt-api logs/);
+});
+
+test('K-11 skips without the negative probes or the crafted results', async () => {
+  assert.equal((await check('neg_crafted_unknown_kid', { data: oidcData(), ctx: CTX })).status, 'skip');
+  assert.equal((await run('neg_crafted_unknown_kid', good())).status, 'skip');
+  assert.equal((await run('neg_crafted_unknown_kid', withCrafted({ skipped: 'x' }))).status, 'skip');
+});
+
+test('K-11 fails when any variant is accepted or the exchange answers with the wrong error', async () => {
+  const accepted = goodCrafted();
+  accepted.hs256.jit = http(200);
+  assert.equal((await run('neg_crafted_unknown_kid', withCrafted(accepted))).status, 'fail');
+  const issued = goodCrafted();
+  issued.past_exp.exchange = ex(200, null, { has_access_token: true });
+  assert.equal((await run('neg_crafted_unknown_kid', withCrafted(issued))).status, 'fail');
+  const wrong = goodCrafted();
+  wrong.wrong_iss.exchange = ex(400, 'invalid_request');
+  const r = await run('neg_crafted_unknown_kid', withCrafted(wrong));
+  assert.equal(r.status, 'fail');
+  assert.match(r.detail, /expected invalid_grant/);
+});
+
+test('K-11 warns on a 5xx from the JIT route', async () => {
+  const c = goodCrafted();
+  c.hs256.jit = http(503);
+  assert.equal((await run('neg_crafted_unknown_kid', withCrafted(c))).status, 'warn');
+});
+
+test('craftToken merges the header and claims, uses a random kid and keeps the signature', () => {
+  const token = jwt({ role: 'postgres', iss: 'https://integrations.vercel.com/oac_x', exp: 2_000_000_000 });
+  const out = craftToken(token, { header: { alg: 'HS256' }, claims: { exp: 5 } });
+  const [h, p, sig] = out.split('.');
+  const header = JSON.parse(Buffer.from(h, 'base64url').toString());
+  const claims = JSON.parse(Buffer.from(p, 'base64url').toString());
+  assert.equal(header.alg, 'HS256');
+  assert.notEqual(header.kid, 'k');
+  assert.match(header.kid, /^[0-9a-f]{24}$/);
+  assert.equal(claims.exp, 5);
+  assert.equal(claims.role, 'postgres');
+  assert.equal(sig, 'sig');
+  assert.notEqual(craftToken(token).split('.')[0], craftToken(token).split('.')[0]);
+});
+
+test('runNegativeProbes sends the crafted variants to the JIT route and the exchange without leaking a token', async () => {
+  const jitCalls = [];
+  const p = probes({
+    craft: (token, spec) => `${token}|${JSON.stringify(spec)}`,
+    requestJit: async (token) => { jitCalls.push(token); return { status: 403, error: `refused ${token}`, ms: 3 }; },
+    nowMs: () => 1_000_000_000_000,
+  });
+  const out = await p.run();
+  assert.equal(jitCalls.length, 3);
+  assert.ok(jitCalls.every((t) => t.startsWith(`${JIT}|`)));
+  assert.deepEqual(Object.keys(out.crafted), ['hs256', 'wrong_iss', 'past_exp']);
+  assert.ok(jitCalls.some((t) => t.includes('"alg":"HS256"')));
+  assert.ok(jitCalls.some((t) => t.includes('oac_negativeprobe')));
+  assert.ok(jitCalls.some((t) => t.includes(`"exp":${1_000_000_000 - 3600}`)));
+  assert.equal(p.seen.exchange.length, 13);
+  const text = JSON.stringify(out);
+  assert.ok(!text.includes(JIT) && !text.includes(RES));
+  assert.equal(out.crafted.hs256.jit.status, 403);
+});
+
+test('runNegativeProbes skips the crafted JIT probes without a JIT token', async () => {
+  const out = await runNegativeProbes({
+    baseUrl: 'https://x', ref: REF, mgmt: 'https://m', apikey: 'k', resourceToken: RES,
+    fetchImpl: async () => new Response('{}', { status: 401 }), login: async () => AUTH_FAILED, exchange: async () => ex(400, 'invalid_grant'),
+    tamper: (t) => `${t}x`, randomRef: () => 'abc', craft: (t) => `${t}c`, requestJit: async () => ({ status: 403 }),
+  });
+  assert.deepEqual(out.crafted.hs256.jit, { skipped: 'no JIT resource token' });
+  assert.equal(out.crafted.hs256.exchange.status, 400);
+});

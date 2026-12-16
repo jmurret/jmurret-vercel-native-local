@@ -39,7 +39,8 @@ async function callApis({ baseUrl, apikey, fetchImpl }, token, names = Object.ke
 
 // The broadcast endpoint answers 202 before it authorizes a private message, so an HTTP status cannot show a refusal.
 // Joining a private channel over the websocket does: SUBSCRIBED means accepted, CHANNEL_ERROR means refused.
-async function joinPrivateChannel({ baseUrl, apikey, createClientImpl = defaultCreateClient, realtimeTimeoutMs = REALTIME_JOIN_TIMEOUT_MS }, token) {
+// { isPrivate: false } joins a public channel instead: only the token is checked, not the channel's policies.
+async function joinPrivateChannel({ baseUrl, apikey, createClientImpl = defaultCreateClient, realtimeTimeoutMs = REALTIME_JOIN_TIMEOUT_MS }, token, { isPrivate = true } = {}) {
   const started = Date.now();
   const secrets = [token, apikey];
   let client;
@@ -48,7 +49,7 @@ async function joinPrivateChannel({ baseUrl, apikey, createClientImpl = defaultC
     await client.realtime.setAuth(token);
     const outcome = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ status: 'TIMED_OUT', error: `no answer within ${realtimeTimeoutMs} ms` }), realtimeTimeoutMs);
-      client.channel(`negative-probe-${randomBytes(6).toString('hex')}`, { config: { private: true } }).subscribe((status, err) => {
+      client.channel(`negative-probe-${randomBytes(6).toString('hex')}`, { config: { private: isPrivate } }).subscribe((status, err) => {
         if (!REALTIME_OUTCOMES.includes(status)) return;
         clearTimeout(timer);
         resolve({ status, ...(err?.message && { error: redact(err.message, secrets).slice(0, MAX_ERROR_CHARS) }) });
@@ -92,6 +93,20 @@ async function mgmtGet(mgmt, path, token, fetchImpl) {
   }
 }
 
+// K-11: tokens that are wrong in a way the claims show (alg, iss, exp), each with a kid no key matches, so the check
+// should fail before any JWKS fetch.
+const CRAFTED_VARIANTS = (nowS) => ({
+  hs256: { header: { alg: 'HS256' } },
+  wrong_iss: { claims: { iss: 'https://integrations.vercel.com/oac_negativeprobe' } },
+  past_exp: { claims: { exp: nowS - 3600 } },
+});
+
+const keepJit = (r, secrets) => ({
+  status: r?.status ?? null,
+  ...(r?.error && { error: redact(r.error, secrets).slice(0, MAX_ERROR_CHARS) }),
+  ms: r?.ms,
+});
+
 const skipUnless = (token, why, run) => (token ? run() : Promise.resolve({ skipped: why }));
 const NO_DEFAULT = 'no default-role resource token';
 const NO_JIT = 'no JIT resource token';
@@ -99,11 +114,27 @@ const NO_READ_ONLY = 'no read-only resource token';
 const NO_OIDC = 'no Vercel OIDC token';
 const NO_EXCHANGED = 'no exchanged token';
 
+// Each variant goes to the JIT route (as the JIT token) and to the exchange (as the default-role token).
+async function runCrafted({ craft, requestJit, ex, jitToken, resourceToken, secrets, nowS }) {
+  const entries = await Promise.all(Object.entries(CRAFTED_VARIANTS(nowS)).map(async ([name, spec]) => {
+    const craftedJit = jitToken ? craft(jitToken, spec) : null;
+    const craftedSubject = craft(resourceToken, spec);
+    const all = [...secrets, craftedJit, craftedSubject];
+    const [jit, exchange] = await Promise.all([
+      skipUnless(craftedJit, NO_JIT, async () => keepJit(await requestJit(craftedJit), all)),
+      ex({ subject_token: craftedSubject }),
+    ]);
+    return [name, { jit, exchange }];
+  }));
+  return Object.fromEntries(entries);
+}
+
 // login(token, role) -> a pooler login result. exchange(params, ref) -> a postExchange result.
+// craft(token, { header, claims }) and requestJit(token) -> a JIT route result (K-11).
 // tamper(token), randomRef() and mgmt (the Management API URL) come from diagnostics-core.
 async function runNegativeProbes({
   baseUrl, ref, mgmt, apikey, oidcToken, resourceToken, jitToken, readOnlyToken, exchangedToken,
-  fetchImpl = (...a) => fetch(...a), createClientImpl, realtimeTimeoutMs, login, exchange, tamper, randomRef, jitRole = 'postgres',
+  fetchImpl = (...a) => fetch(...a), createClientImpl, realtimeTimeoutMs, login, exchange, tamper, randomRef, jitRole = 'postgres', craft, requestJit, nowMs = Date.now,
 }) {
   if (!resourceToken) return { skipped: 'no resource token' };
   const deps = { baseUrl, apikey, fetchImpl, createClientImpl, realtimeTimeoutMs };
@@ -144,7 +175,9 @@ async function runNegativeProbes({
     exSubject(exchangedToken, NO_EXCHANGED),
   ]);
   const tamperedStorage = tamperedApis.storage;
+  const crafted = craft && requestJit ? await runCrafted({ craft, requestJit, ex, jitToken, resourceToken, secrets, nowS: Math.floor(nowMs() / 1000) }) : null;
   return {
+    ...(crafted && { crafted }),
     pooler: { default_role: defaultRole, read_only_as_postgres: readOnlyAsPostgres, tampered: tamperedLogin },
     tampered: { storage: tamperedStorage, realtime: tamperedApis.realtime, exchange: tamperedExchange },
     postgres_role_apis: postgresRoleApis,
@@ -163,4 +196,4 @@ async function runNegativeProbes({
   };
 }
 
-module.exports = { MAX_ERROR_CHARS, callApis, keepLogin, runNegativeProbes };
+module.exports = { MAX_ERROR_CHARS, callApis, joinPrivateChannel, keepLogin, runNegativeProbes, REST };

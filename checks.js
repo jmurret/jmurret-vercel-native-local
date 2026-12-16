@@ -5,6 +5,7 @@ const {
 } = require('./cross-tenant');
 const { FORWARD_HEADER, VARIANTS, notForwardedReason, isForwarded, worstStatus } = require('./gateway-variants');
 const { rollupMatrix, rowStatus } = require('./matrix');
+const { SURFACES: ROTATION_SURFACES, STRICT_SURFACES, JWKS_MAX_AGE_S, parseAcceptWithin } = require('./rotation');
 const {
   STATIC_SECRET_SET, parseCredentialMode, classifyEnvironment, secretFingerprints, parseBaseline, compareRotation, envRefs,
 } = require('./credential-mode');
@@ -156,6 +157,7 @@ function buildContext(data, ctx, env, nowMs) {
     exchange: data.token_exchange ?? null,
     negative: data.negative ?? null,
     burst: data.burst ?? null,
+    rotation: data.rotation ?? null,
   };
 }
 
@@ -807,6 +809,31 @@ const NEGATIVE_CHECKS = [
   },
 ];
 
+// K-11: a token with the wrong alg, iss or exp and a kid no key matches is refused on the JIT route (401 or 403) and on
+// the exchange (invalid_grant). Whether the JWKS was fetched is only visible in the mgmt-api logs.
+const CRAFTED_LABELS = { hs256: 'alg HS256', wrong_iss: 'wrong iss', past_exp: 'past exp' };
+const CRAFTED_CHECKS = [
+  {
+    id: 'neg_crafted_unknown_kid',
+    group: 'negative',
+    matrix: ['K-11'],
+    description: 'A token with alg HS256, a wrong iss or a past exp, each with an unknown kid, is refused on the JIT route (401 or 403) and on the exchange (invalid_grant)',
+    run: (c) => {
+      const s = needNegative(c);
+      if (s) return s;
+      const k = c.negative.crafted;
+      if (!k) return skip('The crafted-token probes were not run.');
+      if (k.skipped) return skip(k.skipped);
+      const items = Object.entries(CRAFTED_LABELS).flatMap(([name, label]) => [
+        { label: `JIT ${label}`, v: httpVerdict(k[name]?.jit, [401, 403]), r: k[name]?.jit },
+        { label: `exchange ${label}`, v: exchangeVerdict(k[name]?.exchange, { codes: ['invalid_grant'] }), r: k[name]?.exchange },
+      ]);
+      const result = refusalResult('JIT 401 or 403, exchange invalid_grant, for every variant', items, null, 'accepted a crafted token');
+      return result.status === 'pass' ? { ...result, detail: 'The count of JWKS fetches is not visible from here: read it in the mgmt-api logs (it should be zero).' } : result;
+    },
+  },
+];
+
 const needExchangeNegative = (c) => {
   const s = needNegative(c);
   if (s) return s;
@@ -1013,6 +1040,195 @@ const BURST_CHECKS = [
       if (limited.length) return warn(expected, actual, `Inconclusive: ${limited.length} requests were rate limited. ${JWKS_NOTE}`);
       if (later > Math.max(first, KID_LATENCY_FLOOR_MS) * KID_P95_FACTOR) return warn(expected, actual, `p95 latency (${later} ms) is more than ${KID_P95_FACTOR}x the first requests (${first} ms): a JWKS fetch for each kid? ${JWKS_NOTE}`);
       return pass(expected, actual, JWKS_NOTE);
+    },
+  },
+];
+
+// ---- Signing-key rotation (K-01 to K-04, K-07): from /api/rotation, not from the diagnostics run. ----
+const ROTATION_NOT_RUN = 'Not run: press "Watch rotation" (/api/rotation), then rotate the key in Vercel.';
+const ROTATION_MGMT_NOTE = 'Whether the new kid reached mgmt-api and the TPA worker is not visible from here: read their logs.';
+const needRotation = (c) => {
+  if (!c.rotation) return skip(ROTATION_NOT_RUN);
+  return c.rotation.skipped ? skip(c.rotation.skipped) : null;
+};
+const acceptBar = (c) => parseAcceptWithin(c.env?.ROTATION_ACCEPT_WITHIN_S);
+const surfaceLimit = (surface, bar) => (STRICT_SURFACES.includes(surface) ? JWKS_MAX_AGE_S : bar);
+const listSurfaces = (items) => [...new Set(items.map((i) => i.surface))].join(', ');
+// Combines per-surface outcomes: fail, then warn, then pass.
+const worstOutcome = (parts) => (parts.some((p) => p.level === 'fail') ? 'fail' : parts.some((p) => p.level === 'warn') ? 'warn' : 'pass');
+const outcomeResult = (parts, expected, actual, passDetail) => {
+  const status = worstOutcome(parts);
+  const problems = parts.filter((p) => p.level !== 'ok').map((p) => `${p.surface}: ${p.note}`).join('; ');
+  if (status === 'pass') return pass(expected, actual, passDetail);
+  return status === 'fail' ? fail(expected, actual, problems) : warn(expected, actual, problems);
+};
+
+const ROTATION_CHECKS = [
+  {
+    id: 'rotation_publish_no_impact',
+    group: 'rotation',
+    matrix: ['K-01'],
+    description: 'After Vercel publishes a new signing key and before it signs with it, every token keeps working on Postgres (JIT), the Data API, Storage, Realtime and the exchange',
+    run: (c) => {
+      const s = needRotation(c);
+      if (s) return s;
+      const r = c.rotation;
+      const ev = r.events;
+      if (ev.published_at_s === null) return skip('No new key was published during the run. Start the watcher, then rotate the key in Vercel.');
+      const expected = 'no refused request between the publication of the new key and the first token signed with it';
+      const refused = (r.refused ?? []).filter((x) => x.phase === 'published');
+      const unclear = (r.inconclusive ?? []).filter((x) => x.phase === 'published');
+      const actual = {
+        new_kids: r.new_kids, published_at_s: ev.published_at_s, activated_at_s: ev.activated_at_s,
+        seconds_published_before_signing: ev.activated_at_s === null ? null : ev.activated_at_s - ev.published_at_s,
+        jwks_cache_control: r.last_jwks?.cache_control ?? null, legs_in_phase: r.phase_legs?.published ?? null, refused: refused.length,
+      };
+      if (refused.length) return fail(expected, actual, `Refused while the new key was only published: ${listSurfaces(refused)} (first at +${refused[0].at_s} s). ${ROTATION_MGMT_NOTE}`);
+      if (!(r.phase_legs?.published > 0)) return warn(expected, actual, 'Inconclusive: the new key was published and used within one check, so no probe ran in between.');
+      if (unclear.length) return warn(expected, actual, `Inconclusive: no clear answer from ${listSurfaces(unclear)} while the new key was only published.`);
+      return pass(expected, actual, `The new kid first showed in the JWKS at +${ev.published_at_s} s. ${ROTATION_MGMT_NOTE}`);
+    },
+  },
+  {
+    id: 'rotation_new_kid_accepted',
+    group: 'rotation',
+    matrix: ['K-02'],
+    description: 'Once Vercel signs with the new key, tokens with the new kid work on Postgres (JIT), the Data API, Storage, Realtime and the exchange, with no failed request',
+    run: (c) => {
+      const s = needRotation(c);
+      if (s) return s;
+      const r = c.rotation;
+      if (r.events.activated_at_s === null) return skip('Vercel did not sign with a new key during the run. Activate the new key in Vercel while the watcher runs.');
+      const expected = 'every request with a new-kid token accepted, on every surface';
+      const refused = (r.refused ?? []).filter((x) => x.which === 'fresh' && x.new_kid);
+      const unclear = (r.inconclusive ?? []).filter((x) => x.which === 'fresh' && x.new_kid);
+      const missing = ROTATION_SURFACES.filter((surface) => r.first_accept?.[surface] === undefined);
+      const actual = { new_kid: r.new_kid, activated_at_s: r.events.activated_at_s, first_accept: r.first_accept, refused: refused.length };
+      if (refused.length) return fail(expected, actual, `Refused a new-kid token: ${listSurfaces(refused)} (first at +${refused[0].at_s} s, ${refused[0].at_s - r.events.activated_at_s} s after the first new-kid token). The new key was published at least 10 minutes earlier, so it should work at once.`);
+      if (unclear.length || missing.length) return warn(expected, actual, `Inconclusive: no accepted answer from ${(missing.length ? missing : [...new Set(unclear.map((i) => i.surface))]).join(', ')}.`);
+      return pass(expected, actual);
+    },
+  },
+  {
+    id: 'rotation_removed_kid_refused',
+    group: 'rotation',
+    matrix: ['K-03'],
+    description: 'After Vercel removes the old key from the JWKS, a token signed with it is refused by JIT and the exchange within the JWKS max-age (5 minutes), and by the Data API, Storage and Realtime within ROTATION_ACCEPT_WITHIN_S',
+    run: (c) => {
+      const s = needRotation(c);
+      if (s) return s;
+      const r = c.rotation;
+      const removedAt = r.events.removed_at_s;
+      if (removedAt === null) return skip('The old key did not leave the JWKS during the run. Activate the new key with a short grace period (10 minutes or less) and keep the run going.');
+      if (r.held_valid_at_removal === false) return skip('The old-kid token held by the watcher had expired when the old key was removed, so a refusal could not be told from an expiry. Use a grace period of 10 minutes or less.');
+      const bar = acceptBar(c);
+      const expected = `old-kid token refused within ${JWKS_MAX_AGE_S} s (JIT, exchange) and ${bar} s (Data API, Storage, Realtime) of the removal`;
+      const obs = r.held_after_removal ?? {};
+      const parts = ROTATION_SURFACES.map((surface) => {
+        const o = obs[surface];
+        const limit = surfaceLimit(surface, bar);
+        if (!o || !o.valid_probes) return { surface, level: 'warn', note: 'no probe ran with a token that was still valid' };
+        if (o.first_refused_at_s !== null) {
+          const delay = o.first_refused_at_s - removedAt;
+          if (delay <= limit) return { surface, level: 'ok', delay };
+          return { surface, level: STRICT_SURFACES.includes(surface) ? 'fail' : 'warn', delay, note: `refused ${delay} s after the removal, more than ${limit} s` };
+        }
+        const window = o.last_valid_at_s - removedAt;
+        return window >= limit
+          ? { surface, level: 'fail', note: `still accepted ${window} s after the removal (limit ${limit} s)` }
+          : { surface, level: 'warn', note: `not refused in the ${window} s the token stayed valid (limit ${limit} s)` };
+      });
+      const actual = { removed_at_s: removedAt, refused_after_s: Object.fromEntries(parts.map((p) => [p.surface, p.delay ?? null])) };
+      return outcomeResult(parts, expected, actual, `The old kid left the JWKS at +${removedAt} s.`);
+    },
+  },
+  {
+    id: 'rotation_activation_latency',
+    group: 'rotation',
+    matrix: ['K-04'],
+    description: 'JIT and the exchange accept the new kid on the first check; the Data API, Storage and Realtime accept it within ROTATION_ACCEPT_WITHIN_S',
+    run: (c) => {
+      const s = needRotation(c);
+      if (s) return s;
+      const r = c.rotation;
+      const activatedAt = r.events.activated_at_s;
+      if (activatedAt === null) return skip('Vercel did not sign with a new key during the run. Activate the new key in Vercel while the watcher runs.');
+      const bar = acceptBar(c);
+      const observed = r.duration_s - activatedAt;
+      const parts = ROTATION_SURFACES.map((surface) => {
+        const at = r.first_accept?.[surface];
+        const limit = surfaceLimit(surface, bar);
+        if (at === undefined) {
+          return observed >= limit
+            ? { surface, level: 'fail', note: `never accepted in the ${observed} s since the first new-kid token (limit ${limit} s)` }
+            : { surface, level: 'warn', note: `not accepted yet; the run watched only ${observed} s (limit ${limit} s)` };
+        }
+        const delay = at - activatedAt;
+        if (STRICT_SURFACES.includes(surface)) {
+          if (delay === 0) return { surface, level: 'ok', delay };
+          return { surface, level: delay <= limit ? 'warn' : 'fail', delay, note: `accepted ${delay} s after the first new-kid token, not at once` };
+        }
+        return delay <= limit ? { surface, level: 'ok', delay } : { surface, level: 'warn', delay, note: `accepted ${delay} s after the first new-kid token, more than ${limit} s` };
+      });
+      const actual = { activated_at_s: activatedAt, accepted_after_s: Object.fromEntries(parts.map((p) => [p.surface, p.delay ?? null])), accept_within_s: bar };
+      return outcomeResult(parts, `JIT and exchange at once, other surfaces within ${bar} s`, actual,
+        'The staging trigger signs at least 10 minutes after publishing, so this approximates a brand-new key: the agreed bar for a true out-of-band rotation is CTRL-2523.');
+    },
+  },
+  {
+    id: 'rotation_service_disruption',
+    group: 'rotation',
+    matrix: ['K-07'],
+    description: 'While a rotation reaches the project, REST requests and a Realtime socket are sampled: PostgREST restarts and Realtime disconnects are known; clients must recover with no manual step',
+    run: (c) => {
+      const s = needRotation(c);
+      if (s) return s;
+      const r = c.rotation;
+      const sm = r.sampling;
+      if (!sm?.legs) return skip('The watcher sampled no requests.');
+      if (r.events.published_at_s === null) return skip('No rotation reached the project during the run.');
+      const expected = 'no failed request or socket close, or ones that recover with no manual step';
+      const actual = { requests: sm.requests, errors: sm.errors, socket_closes: sm.socket_closes, last_bad_at_s: sm.last_bad_at_s, recovered: sm.last_bad_at_s === null ? null : sm.ok_since_last_bad };
+      if (!sm.errors && !sm.socket_closes) return pass(expected, actual, `No error in ${sm.requests} REST requests over ${sm.legs} checks, and the socket stayed open. Check the user docs describe the restarts.`);
+      if (sm.ok_since_last_bad) return warn(expected, actual, 'Known until CTRL-2244 and CTRL-2246: PostgREST restarts or Realtime disconnects, and the clients recovered with no manual step. Errors outside a rotation count here too.');
+      return fail(expected, actual, 'Requests or the Realtime socket were still failing at the end of the run: clients did not recover on their own.');
+    },
+  },
+];
+
+const JIT_KID_WINDOW_MS = 10_000;
+const JIT_KID_NOTE = 'The count of JWKS fetches is only in the mgmt-api logs, and the requests may spread over pods: read it there (at most one per throttle interval).';
+
+const JIT_BURST_CHECKS = [
+  {
+    id: 'burst_jit_unknown_kid',
+    group: 'burst',
+    matrix: ['K-10'],
+    description: '100 JIT requests with random kid values within 10 seconds are all refused with 403, with no 5xx and flat latency',
+    run: (c) => {
+      const b = c.burst;
+      if (!b) return skip(BURST_NOT_RUN);
+      if (b.skipped) return skip(b.skipped);
+      const j = b.jit_unknown_kid;
+      if (!j || j.skipped) return skip(j?.skipped ?? 'No JIT requests ran.');
+      const calls = j.calls ?? [];
+      if (!calls.length) return skip('No JIT requests ran.');
+      const expected = 'every call 403, no 5xx, p95 latency within 3x of the first 5, all sent within 10 s';
+      const statuses = calls.reduce((o, r) => ({ ...o, [r.status ?? 'none']: (o[r.status ?? 'none'] ?? 0) + 1 }), {});
+      const first = median(calls.slice(0, 5).map((r) => r.ms ?? 0));
+      const later = p95(calls.map((r) => r.ms ?? 0));
+      const actual = { calls: calls.length, statuses, elapsed_ms: j.elapsed_ms ?? null, first5_median_ms: first, p95_ms: later };
+      const accepted = calls.filter((r) => is2xx(r.status));
+      const serverErrors = calls.filter((r) => r.status === null || r.status >= 500);
+      const limited = calls.filter((r) => r.status === 429);
+      const wrong = calls.filter((r) => r.status >= 300 && r.status < 500 && r.status !== 403 && r.status !== 429);
+      if (accepted.length) return fail(expected, actual, `regression: ${accepted.length} JIT requests with an unknown kid were accepted`);
+      if (serverErrors.length) return fail(expected, actual, `${serverErrors.length} of ${calls.length} requests got a 5xx or no answer`);
+      if (wrong.length) return fail(expected, actual, `${wrong.length} answers were not 403 (first: ${wrong[0].status})`);
+      if (limited.length) return warn(expected, actual, `Inconclusive: ${limited.length} requests were rate limited. ${JIT_KID_NOTE}`);
+      if ((j.elapsed_ms ?? 0) > JIT_KID_WINDOW_MS) return warn(expected, actual, `Inconclusive: the ${calls.length} requests took ${Math.round(j.elapsed_ms / 1000)} s, more than the 10 s throttle window. ${JIT_KID_NOTE}`);
+      if (later > Math.max(first, KID_LATENCY_FLOOR_MS) * KID_P95_FACTOR) return warn(expected, actual, `p95 latency (${later} ms) is more than ${KID_P95_FACTOR}x the first requests (${first} ms): a JWKS fetch for each kid? ${JIT_KID_NOTE}`);
+      return pass(expected, actual, JIT_KID_NOTE);
     },
   },
 ];
@@ -2054,11 +2270,14 @@ const CHECKS = [
   ...EXCHANGE_CHECKS,
   ...EXCHANGE_NEGATIVE_CHECKS,
   ...NEGATIVE_CHECKS,
+  ...CRAFTED_CHECKS,
   ...SERVICE_CHECKS,
   ...API_CHECKS,
   ...SOAK_CHECKS,
   ...SOAK_EXPIRED_CHECKS,
   ...BURST_CHECKS,
+  ...JIT_BURST_CHECKS,
+  ...ROTATION_CHECKS,
   ...CROSS_TENANT_SERVICES.map(crossTenantServiceCheck),
   ...JIT_PROBES.map(crossTenantJitCheck),
   {

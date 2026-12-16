@@ -73,11 +73,14 @@ async function sampleDisruption(token, {
   let joined = false;
   let open = false;
   let closes = 0;
+  // Cleared before teardown: removeAllChannels makes realtime-js report CLOSED, which is not a disruption.
+  let sampling = true;
   let client;
   try {
     client = createClientImpl(baseUrl, apikey, { auth: { persistSession: false, autoRefreshToken: false }, realtime: { transport: globalThis.WebSocket } });
     await client.realtime.setAuth(token);
     client.channel(`rotation-watch-${randomBytes(6).toString('hex')}`).subscribe((status) => {
+      if (!sampling) return;
       if (status === 'SUBSCRIBED') {
         joined = true;
         open = true;
@@ -102,6 +105,7 @@ async function sampleDisruption(token, {
       await sleep(everyMs);
     }
   } finally {
+    sampling = false;
     try {
       await client?.removeAllChannels?.();
       client?.realtime?.disconnect?.();

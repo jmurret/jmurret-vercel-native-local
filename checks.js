@@ -825,8 +825,8 @@ const EXCHANGE_NEGATIVE_CHECKS = [
       const x = c.negative.exchange;
       const parts = [
         { label: 'grant_type', r: x.bad_grant_type, codes: ['unsupported_grant_type'] },
-        { label: 'subject_token_type', r: x.bad_subject_token_type, codes: ['unsupported_token_type'] },
-        { label: 'requested_token_type', r: x.bad_requested_token_type, codes: ['invalid_request'] },
+        { label: 'subject_token_type', r: x.bad_subject_token_type, codes: ['unsupported_token_type', 'invalid_request'] },
+        { label: 'requested_token_type', r: x.bad_requested_token_type, codes: ['unsupported_token_type', 'invalid_request'] },
       ];
       const items = parts.map(({ label, r, codes }) => {
         const v = exchangeVerdict(r, { codes });

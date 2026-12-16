@@ -125,6 +125,11 @@ test('X-02 fails on a stack frame, a long description or the wrong error; warns 
   assert.equal(long.status, 'fail');
   const wrong = await run('exchange_bad_params', patch('exchange.bad_subject_token_type', ex(400, 'invalid_grant')));
   assert.equal(wrong.status, 'fail');
+  for (const key of ['bad_subject_token_type', 'bad_requested_token_type']) {
+    for (const code of ['invalid_request', 'unsupported_token_type']) {
+      assert.equal((await run('exchange_bad_params', patch(`exchange.${key}`, ex(400, code)))).status, 'pass', `${key} ${code}`);
+    }
+  }
   const flagOff = await run('exchange_bad_params', undefined, { token_exchange: { status: 404, error: 'Unsupported grant_type' } });
   assert.equal(flagOff.status, 'warn');
 });

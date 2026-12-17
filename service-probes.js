@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const { GATEWAY_HEADER, variantHeaders, normalizeGatewayVersion } = require('./gateway-variants');
+const { REST_PATH, GRAPHQL_QUERY, restRows, graphqlRows, rowsDigest, graphqlError } = require('./data-api');
 
 const PROBE_TIMEOUT_MS = 8000;
 const DEFAULT_EDGE_FUNCTION = 'whoami-vercel';
@@ -7,6 +8,8 @@ const DEFAULT_EDGE_FUNCTION = 'whoami-vercel';
 const INVALID_TOKEN = 'not.a.jwt';
 const ECHO_HEADER = 'x-echo-function';
 const VERIFY_FUNCTION = 'verify-vercel';
+// TX-09: verify_jwt off; verifies the exchanged token against the project's JWKS itself.
+const VERIFY_EXCHANGED_FUNCTION = 'verify-supabase';
 const ECHO_FUNCTION = 'echo-headers';
 const ECHO_JWT_FUNCTION = 'echo-headers-jwt';
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
@@ -78,46 +81,69 @@ async function edgeFunction(args, name) {
   return { function: name, ...dropBody(r) };
 }
 
-// TX-06: a function with verify_jwt off verifies the Vercel resource token itself. No exchange.
-async function edgeSelfVerify(args) {
-  const r = await callService({ ...args, method: 'POST', path: `/functions/v1/${VERIFY_FUNCTION}`, body: {} });
-  if (r.error) return { function: VERIFY_FUNCTION, ...r };
-  return { function: VERIFY_FUNCTION, ...dropBody(r), ...(r.parsed?.verified === true ? {} : { error: 'the function did not verify the token' }) };
+// A function with verify_jwt off that verifies the bearer token itself and answers { verified: true }: verify-vercel
+// for the Vercel resource token (TX-06), verify-supabase for the exchanged token (TX-09). No exchange happens here.
+async function edgeSelfVerify(args, name = VERIFY_FUNCTION) {
+  const r = await callService({ ...args, method: 'POST', path: `/functions/v1/${name}`, body: {} });
+  if (r.error) return { function: name, ...r };
+  return { function: name, ...dropBody(r), ...(r.parsed?.verified === true ? {} : { error: 'the function did not verify the token' }) };
 }
 
 // TX-07b: a function that echoes SHA-256 hashes of the headers it received. The result says whether the
-// Authorization header holds the exchanged token unchanged. Never returns the token or a hash.
-async function headerEcho(args, name, exchangedToken) {
-  const r = await callService({ ...args, token: exchangedToken, method: 'POST', path: `/functions/v1/${name}`, body: {} });
+// Authorization header holds `token` unchanged. Never returns the token or a hash. N-12 sends the resource token to
+// the verify_jwt on copy, where the Functions ingress should refuse it before the function runs.
+async function headerEcho(args, name, token) {
+  const r = await callService({ ...args, token, method: 'POST', path: `/functions/v1/${name}`, body: {} });
   if (r.error) return { function: name, ...r };
   const echoed = r.parsed ?? {};
   return {
     function: name,
     ...dropBody(r),
-    authorization_matches: echoed.authorization_sha256 === sha256(exchangedToken),
+    authorization_matches: echoed.authorization_sha256 === sha256(token),
     apikey_present: Boolean(args.apikey) && echoed.apikey_sha256 === sha256(args.apikey),
     sb_api_key_present: echoed.sb_api_key_present === true,
   };
 }
 
+// API-05: public.countries over REST or GraphQL. Keeps a row count and a digest of the rows, not the rows.
+async function dataApiRead(args, kind) {
+  const r = kind === 'graphql'
+    ? await callService({ ...args, method: 'POST', path: '/graphql/v1', body: { query: GRAPHQL_QUERY } })
+    : await callService({ ...args, path: REST_PATH });
+  if (r.error) return r;
+  const gqlError = kind === 'graphql' ? graphqlError(r) : null;
+  if (gqlError) return { ...dropBody(r), error: gqlError };
+  const rows = kind === 'graphql' ? graphqlRows(r.parsed) : restRows(r.parsed);
+  return { ...dropBody(r), ...(rows ? { row_count: rows.length, rows_sha256: rowsDigest(rows) } : { error: 'the response has no rows' }) };
+}
+
 // Runs the service probes for one gateway variant. Storage takes the Vercel resource token. Auth admin and Edge
 // Functions with verify_jwt on accept only project-signed JWTs, so they take the exchanged token (null when the
 // exchange failed; those probes are then skipped). The Edge Function control sends an invalid token.
+// The Data API reads (API-05) and verify-supabase (TX-09) also take the exchanged token. N-12 sends the resource
+// token to Auth admin and to echo-headers-jwt, which must refuse it.
 async function runServiceProbes({ baseUrl, apikey, resourceToken, exchangedToken, variant, functionName, fetchImpl }) {
   const name = FUNCTION_NAME_RE.test(functionName ?? '') ? functionName : DEFAULT_EDGE_FUNCTION;
   const base = { baseUrl, apikey, variant, fetchImpl };
   const noExchange = { skipped: 'token exchange did not return a token' };
+  const noResource = { skipped: 'no resource token' };
+  const withExchanged = (probe) => (exchangedToken ? probe({ ...base, token: exchangedToken }) : noExchange);
   // Functions go through api-gateway v1 only today, so these run on v1 only.
   const v1Only = { skipped: 'Functions go through api-gateway v1 only' };
   const onV1 = variant === 'v2' ? () => v1Only : (probe) => probe();
-  const [authAdmin, storage, edge, edgeNoToken, selfVerify, echo, echoJwt] = await Promise.all([
-    exchangedToken ? authAdminListUsers({ ...base, token: exchangedToken }) : noExchange,
+  const [authAdmin, storage, edge, edgeNoToken, selfVerify, echo, echoJwt, restExchanged, graphqlExchanged, selfVerifyExchanged, authAdminResource, echoJwtResource] = await Promise.all([
+    withExchanged(authAdminListUsers),
     storageList({ ...base, token: resourceToken }),
-    exchangedToken ? edgeFunction({ ...base, token: exchangedToken }, name) : noExchange,
+    withExchanged((args) => edgeFunction(args, name)),
     edgeFunction({ ...base, token: INVALID_TOKEN }, name),
-    onV1(() => (resourceToken ? edgeSelfVerify({ ...base, token: resourceToken }) : { skipped: 'no resource token' })),
+    onV1(() => (resourceToken ? edgeSelfVerify({ ...base, token: resourceToken }) : noResource)),
     onV1(() => (exchangedToken ? headerEcho(base, ECHO_FUNCTION, exchangedToken) : noExchange)),
     onV1(() => (exchangedToken ? headerEcho(base, ECHO_JWT_FUNCTION, exchangedToken) : noExchange)),
+    withExchanged((args) => dataApiRead(args, 'rest')),
+    withExchanged((args) => dataApiRead(args, 'graphql')),
+    onV1(() => withExchanged((args) => edgeSelfVerify(args, VERIFY_EXCHANGED_FUNCTION))),
+    resourceToken ? authAdminListUsers({ ...base, token: resourceToken }) : noResource,
+    onV1(() => (resourceToken ? headerEcho(base, ECHO_JWT_FUNCTION, resourceToken) : noResource)),
   ]);
   return {
     auth_admin_list_users: authAdmin,
@@ -127,7 +153,14 @@ async function runServiceProbes({ baseUrl, apikey, resourceToken, exchangedToken
     edge_function_self_verify: selfVerify,
     header_echo: echo,
     header_echo_jwt: echoJwt,
+    rest_exchanged: restExchanged,
+    graphql_exchanged: graphqlExchanged,
+    edge_function_self_verify_exchanged: selfVerifyExchanged,
+    auth_admin_resource_token: authAdminResource,
+    edge_function_jwt_resource_token: echoJwtResource,
   };
 }
 
-module.exports = { callService, dropBody, DEFAULT_EDGE_FUNCTION, VERIFY_FUNCTION, ECHO_FUNCTION, ECHO_JWT_FUNCTION, sha256, runServiceProbes };
+module.exports = {
+  callService, dropBody, DEFAULT_EDGE_FUNCTION, VERIFY_FUNCTION, VERIFY_EXCHANGED_FUNCTION, ECHO_FUNCTION, ECHO_JWT_FUNCTION, sha256, runServiceProbes,
+};

@@ -14,6 +14,7 @@ function collectRequests({ exchange, v1, v2, api, negative }) {
   if (api && !api.skipped) {
     for (const [name, r] of Object.entries(api.rest_graphql ?? {})) add(`rest_graphql.${name}`, 'v1', r);
     for (const [name, r] of Object.entries(api.storage_round_trip ?? {})) if (r && typeof r === 'object') add(`storage.${name}`, 'v1', r);
+    for (const [name, r] of Object.entries(api.storage_round_trip_exchanged ?? {})) if (r && typeof r === 'object') add(`storage_exchanged.${name}`, 'v1', r);
   }
   if (negative && !negative.skipped) {
     for (const [name, r] of Object.entries(negative.exchange ?? {})) add(`negative.exchange.${name}`, 'mgmt', r);

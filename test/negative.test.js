@@ -179,12 +179,13 @@ test('runNegativeProbes sends every probe and never returns a token', async () =
   const out = await p.run();
   const text = JSON.stringify(out);
   for (const token of [RES, JIT, RO, OIDC, EXCH, `${RES}x`, `${JIT}x`]) assert.ok(!text.includes(token), 'a token is in the output');
-  assert.equal(p.seen.login.length, 3);
+  assert.equal(p.seen.login.length, 4);
   assert.ok(p.seen.login.every((l) => l.role === 'postgres'));
+  assert.equal(p.seen.login.filter((l) => l.token === EXCH).length, 1);
   assert.equal(p.seen.exchange.length, 10);
   assert.equal(p.seen.exchange.find((e) => e.ref === 'zyxwvutsrqponmlkjihg').params.subject_token, RES);
   assert.ok(p.seen.fetch.some((f) => f.url.endsWith(`/v1/projects/${REF}/api-keys`) && f.auth === `Bearer ${EXCH}`));
-  assert.deepEqual(Object.keys(out), ['pooler', 'tampered', 'postgres_role_apis', 'mgmt_outside_jit', 'exchange']);
+  assert.deepEqual(Object.keys(out), ['pooler', 'exchanged_db', 'tampered', 'postgres_role_apis', 'mgmt_outside_jit', 'exchange']);
   assert.equal(out.postgres_role_apis.rest.status, 401);
 });
 
@@ -261,8 +262,10 @@ test('runNegativeProbes sends the crafted variants to the JIT route and the exch
     nowMs: () => 1_000_000_000_000,
   });
   const out = await p.run();
-  assert.equal(jitCalls.length, 3);
-  assert.ok(jitCalls.every((t) => t.startsWith(`${JIT}|`)));
+  // Three crafted JIT tokens, and the exchanged token (N-13).
+  assert.equal(jitCalls.length, 4);
+  assert.equal(jitCalls.filter((t) => t.startsWith(`${JIT}|`)).length, 3);
+  assert.equal(jitCalls.filter((t) => t === EXCH).length, 1);
   assert.deepEqual(Object.keys(out.crafted), ['hs256', 'wrong_iss', 'past_exp']);
   assert.ok(jitCalls.some((t) => t.includes('"alg":"HS256"')));
   assert.ok(jitCalls.some((t) => t.includes('oac_negativeprobe')));
@@ -271,6 +274,73 @@ test('runNegativeProbes sends the crafted variants to the JIT route and the exch
   const text = JSON.stringify(out);
   assert.ok(!text.includes(JIT) && !text.includes(RES));
   assert.equal(out.crafted.hs256.jit.status, 403);
+});
+
+// ---- N-13: the exchanged token on the database ----
+const exchangedDb = (over = {}) => ({
+  pooler: { endpoint: 'h:6543', ...AUTH_FAILED },
+  direct: { endpoint: '1.2.3.4', family: 4, ...AUTH_FAILED },
+  jit_route: { status: 401, error: 'Unauthorized', ms: 3 },
+  ...over,
+});
+const withExchangedDb = (value) => ({ ...good(), exchanged_db: value });
+const DIRECT_OK = { jit: { postgres_login: { current_user: 'postgres' }, direct_login: { current_user: 'postgres' } } };
+const n13 = (value, extra = DIRECT_OK) => run('neg_exchanged_token_database', withExchangedDb(value), extra);
+
+test('N-13 passes when the pooler, the direct host and the JIT route all refuse the exchanged token', async () => {
+  const r = await n13(exchangedDb());
+  assert.equal(r.status, 'pass', r.detail);
+  assert.deepEqual(r.matrix, ['N-13']);
+  assert.equal((await n13(exchangedDb({ jit_route: { status: 403, error: 'Forbidden' } }))).status, 'pass');
+});
+
+test('N-13 fails when a login or the JIT route accepts the exchanged token', async () => {
+  const pooler = await n13(exchangedDb({ pooler: { endpoint: 'h:6543', current_user: 'postgres' } }));
+  assert.equal(pooler.status, 'fail');
+  assert.match(pooler.detail, /regression: pooler login accepted the exchanged token/);
+  assert.equal((await n13(exchangedDb({ direct: { endpoint: '1.2.3.4', family: 4, current_user: 'postgres' } }))).status, 'fail');
+  assert.equal((await n13(exchangedDb({ jit_route: { status: 200, ms: 3 } }))).status, 'fail');
+});
+
+test('N-13 warns when the JIT route refuses the exchanged token only by its role check', async () => {
+  const r = await n13(exchangedDb({ jit_route: { status: 403, error: 'Token role does not match requested role' } }));
+  assert.equal(r.status, 'warn');
+  assert.match(r.detail, /authenticated the project-signed token and only the role check refused it/);
+});
+
+test('N-13 skips the direct login on a host with no route; a failed control makes a refusal inconclusive', async () => {
+  const noRoute = await n13(exchangedDb({ direct: { endpoint: '[::1]', family: 6, code: 'ENETUNREACH', error: 'connect ENETUNREACH' } }));
+  assert.equal(noRoute.status, 'pass', noRoute.detail);
+  assert.ok(!('direct login' in noRoute.actual));
+  const noControl = await n13(exchangedDb(), { jit: { postgres_login: { current_user: 'postgres' }, direct_login: { skipped: 'x' } } });
+  assert.equal(noControl.status, 'warn');
+  assert.match(noControl.detail, /direct login: the control direct login \(jit_direct_login\) did not run as postgres, so a refusal proves nothing/);
+  const noPoolerControl = await n13(exchangedDb(), { jit: { postgres_login: { error: 'x' }, direct_login: { current_user: 'postgres' } } });
+  assert.match(noPoolerControl.detail, /pooler login: the control login/);
+});
+
+test('N-13 skips without the exchanged token or the probes', async () => {
+  assert.equal((await n13({ skipped: 'no exchanged token' })).status, 'skip');
+  assert.equal((await run('neg_exchanged_token_database', good())).status, 'skip');
+  assert.equal((await check('neg_exchanged_token_database', { data: oidcData(), ctx: CTX })).status, 'skip');
+});
+
+test('runNegativeProbes sends the exchanged token to the pooler, the direct host and the JIT route, and keeps no token', async () => {
+  const direct = [];
+  const jit = [];
+  const p = probes({
+    loginDirect: async (token) => { direct.push(token); return { endpoint: '[::1]', family: 6, code: 'ENETUNREACH', error: `connect ENETUNREACH ${token}` }; },
+    requestJit: async (token) => { jit.push(token); return { status: 401, error: `Unauthorized ${token}`, ms: 2 }; },
+  });
+  const out = await p.run();
+  assert.deepEqual(direct, [EXCH]);
+  assert.deepEqual(jit, [EXCH]);
+  assert.equal(out.exchanged_db.pooler.code, '28P01');
+  assert.deepEqual([out.exchanged_db.direct.family, out.exchanged_db.direct.code], [6, 'ENETUNREACH']);
+  assert.equal(out.exchanged_db.jit_route.status, 401);
+  assert.ok(!JSON.stringify(out).includes(EXCH), 'the exchanged token is in the output');
+  const none = await probes({ exchangedToken: null }).run();
+  assert.deepEqual(none.exchanged_db, { skipped: 'no exchanged token' });
 });
 
 test('runNegativeProbes skips the crafted JIT probes without a JIT token', async () => {

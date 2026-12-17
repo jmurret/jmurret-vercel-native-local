@@ -436,6 +436,10 @@ verify_jwt = true
 enabled = true
 verify_jwt = false
 
+[functions.verify-supabase]
+enabled = true
+verify_jwt = false
+
 [functions.echo-headers]
 enabled = true
 verify_jwt = false

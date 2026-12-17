@@ -16,6 +16,15 @@ test('lists the requests with their request ids and no tokens', () => {
   assert.doesNotMatch(report, /secret/);
 });
 
+test('collectRequests lists the Storage round trip with the exchanged token (API-06) and skips it when skipped', () => {
+  const step = (id) => ({ status: 200, gateway_version: 'v1', request_id: id });
+  const rows = collectRequests({
+    api: { storage_round_trip_exchanged: { bucket: 'vercel-oidc-probe', list: step('s1'), upload: step('s2'), download: { ...step('s3'), matches: true } } },
+  });
+  assert.deepEqual(rows.map((r) => [r.name, r.request_id]), [['storage_exchanged.list', 's1'], ['storage_exchanged.upload', 's2'], ['storage_exchanged.download', 's3']]);
+  assert.deepEqual(collectRequests({ api: { storage_round_trip_exchanged: { skipped: 'no exchanged token' } } }), []);
+});
+
 test('collectRequests lists the negative probes that carry a request id, and never a body', () => {
   const rows = collectRequests({
     negative: {

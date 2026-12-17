@@ -66,6 +66,7 @@ async function joinPrivateChannel({ baseUrl, apikey, createClientImpl = defaultC
   }
 }
 
+// `family` and `resolve_failed` come from a direct login: they let N-13 skip a host this runtime cannot reach.
 const keepLogin = (r, secrets) =>
   r?.skipped
     ? { skipped: r.skipped }
@@ -74,6 +75,8 @@ const keepLogin = (r, secrets) =>
         ...(r.current_user && { current_user: r.current_user }),
         ...(r.code && { code: r.code }),
         ...(r.error && { error: redact(r.error, secrets).slice(0, MAX_ERROR_CHARS) }),
+        ...(r.family && { family: r.family }),
+        ...(r.resolve_failed && { resolve_failed: true }),
         ms: r.ms,
       };
 
@@ -129,12 +132,29 @@ async function runCrafted({ craft, requestJit, ex, jitToken, resourceToken, secr
   return Object.fromEntries(entries);
 }
 
-// login(token, role) -> a pooler login result. exchange(params, ref) -> a postExchange result.
-// craft(token, { header, claims }) and requestJit(token) -> a JIT route result (K-11).
+// N-13: the exchanged token (project-signed, role service_role) as the Postgres password through the pooler and on the
+// direct host, and on the JIT route. Every one must be refused.
+async function runExchangedDatabase({ exchangedToken, login, loginDirect, requestJit, secrets }) {
+  const all = [...secrets, exchangedToken];
+  const [pooler, direct, jitRoute] = await Promise.all([
+    login(exchangedToken),
+    loginDirect ? loginDirect(exchangedToken) : { skipped: 'no direct login' },
+    requestJit ? requestJit(exchangedToken) : { skipped: 'no JIT route' },
+  ]);
+  return {
+    pooler: keepLogin(pooler, all),
+    direct: keepLogin(direct, all),
+    jit_route: jitRoute?.skipped ? { skipped: jitRoute.skipped } : keepJit(jitRoute, all),
+  };
+}
+
+// login(token, role) -> a pooler login result. loginDirect(token) -> a direct login result (N-13).
+// exchange(params, ref) -> a postExchange result.
+// craft(token, { header, claims }) and requestJit(token) -> a JIT route result (K-11, N-13).
 // tamper(token), randomRef() and mgmt (the Management API URL) come from diagnostics-core.
 async function runNegativeProbes({
   baseUrl, ref, mgmt, apikey, oidcToken, resourceToken, jitToken, readOnlyToken, exchangedToken,
-  fetchImpl = (...a) => fetch(...a), createClientImpl, realtimeTimeoutMs, login, exchange, tamper, randomRef, jitRole = 'postgres', craft, requestJit, nowMs = Date.now,
+  fetchImpl = (...a) => fetch(...a), createClientImpl, realtimeTimeoutMs, login, loginDirect, exchange, tamper, randomRef, jitRole = 'postgres', craft, requestJit, nowMs = Date.now,
 }) {
   if (!resourceToken) return { skipped: 'no resource token' };
   const deps = { baseUrl, apikey, fetchImpl, createClientImpl, realtimeTimeoutMs };
@@ -152,6 +172,7 @@ async function runNegativeProbes({
     mgmtResource, mgmtExchanged,
     badGrant, badSubjectType, badRequestedType, audience, unknownRefResult,
     tamperedExchange, subjectJit, subjectReadOnly, subjectOidc, subjectExchanged,
+    exchangedDb,
   ] = await Promise.all([
     log(resourceToken, jitRole),
     skipUnless(readOnlyToken, NO_READ_ONLY, () => log(readOnlyToken, jitRole)),
@@ -173,12 +194,16 @@ async function runNegativeProbes({
     exSubject(readOnlyToken, NO_READ_ONLY),
     exSubject(oidcToken, NO_OIDC),
     exSubject(exchangedToken, NO_EXCHANGED),
+    skipUnless(exchangedToken, NO_EXCHANGED, () => runExchangedDatabase({
+      exchangedToken, login: (token) => login(token, jitRole), loginDirect, requestJit, secrets,
+    })),
   ]);
   const tamperedStorage = tamperedApis.storage;
   const crafted = craft && requestJit ? await runCrafted({ craft, requestJit, ex, jitToken, resourceToken, secrets, nowS: Math.floor(nowMs() / 1000) }) : null;
   return {
     ...(crafted && { crafted }),
     pooler: { default_role: defaultRole, read_only_as_postgres: readOnlyAsPostgres, tampered: tamperedLogin },
+    exchanged_db: exchangedDb,
     tampered: { storage: tamperedStorage, realtime: tamperedApis.realtime, exchange: tamperedExchange },
     postgres_role_apis: postgresRoleApis,
     mgmt_outside_jit: { resource: mgmtResource, exchanged: mgmtExchanged },

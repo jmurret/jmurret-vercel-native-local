@@ -551,6 +551,52 @@ const SERVICE_CHECKS = [
       return pass('accepted', { act_sub: claims.act.sub ?? null, environment: claims.environment });
     },
   },
+  {
+    id: 'api_rest_graphql_exchanged',
+    group: 'services',
+    matrix: ['API-05'],
+    gateway: ['rest_exchanged', 'graphql_exchanged'],
+    description: 'Data API select over REST and GraphQL with the exchanged token as bearer and the publishable key as apikey returns 200 and the same rows as with the Vercel token',
+    run: (c) => {
+      const rest = serviceProbe(c, 'rest_exchanged');
+      if (rest.skip) return rest.skip;
+      const gql = serviceProbe(c, 'graphql_exchanged');
+      if (gql.skip) return gql.skip;
+      const expected = '200 on REST and GraphQL, same rows as with the Vercel token (API-01)';
+      const shownRead = (r) => ({ status: r.status ?? null, row_count: r.row_count ?? null, ...(r.error && { error: r.error }), gateway_version: r.gateway_version ?? null, request_id: r.request_id ?? null });
+      const vercelRows = c.apiMatrix?.rest_graphql?.rest?.rows_sha256 ?? null;
+      const actual = { rest: shownRead(rest.r), graphql: shownRead(gql.r) };
+      const problems = [];
+      for (const [label, r] of [['REST', rest.r], ['GraphQL', gql.r]]) if (!okStatus(r) || r.error) problems.push(describeFailure(label, r));
+      if (!problems.length) {
+        if (rest.r.rows_sha256 !== gql.r.rows_sha256) problems.push('GraphQL rows differ from the REST rows');
+        if (vercelRows && rest.r.rows_sha256 !== vercelRows) problems.push('the rows differ from the rows read with the Vercel token (API-01)');
+      }
+      if (problems.length) return fail(expected, actual, problems.join('; '));
+      if (!rest.r.row_count) return warn(expected, actual, `public.countries has no rows, so equal rows prove little. ${MIGRATION_HINT}`);
+      return pass(expected, actual, vercelRows ? undefined : 'API-01 read no rows with the Vercel token, so only REST and GraphQL were compared.');
+    },
+  },
+  {
+    id: 'service_edge_function_self_verify_exchanged',
+    group: 'services',
+    matrix: ['TX-09'],
+    description: "An Edge Function with verify_jwt off (verify-supabase) verifies the exchanged token itself against the project's JWKS",
+    run: (c) => {
+      const p = serviceProbe(c, 'edge_function_self_verify_exchanged');
+      if (p.skip) return p.skip;
+      const r = p.r;
+      const expected = 'HTTP 200, exchanged token verified by the function';
+      const actual = { status: r.status ?? null, ...(r.error && { error: r.error }) };
+      if (r.status === 404) return warn(expected, actual, FUNCTIONS_NOT_DEPLOYED);
+      if (r.status === null) return fail(expected, actual, r.error);
+      if (r.error && /HS256/.test(r.error)) {
+        return warn(expected, actual, 'The project signs with the legacy JWT secret, which has no public key, so the function cannot verify the token from the JWKS. Rotate to asymmetric signing keys.');
+      }
+      if (r.error) return fail(expected, actual, `verify-supabase refused the exchanged token: ${r.error}`);
+      return pass(expected, { status: r.status, ms: r.ms, gateway_version: r.gateway_version, request_id: r.request_id ?? null });
+    },
+  },
 ];
 
 // The result of one API probe (data.api_matrix), or the skip result.
@@ -568,6 +614,52 @@ function apiProbe(c, name) {
 const MIGRATION_HINT = 'Apply the migrations in supabase/migrations (`pnpm run bootstrap`).';
 const okStatus = (r) => r?.status >= 200 && r?.status < 300;
 const describeFailure = (label, r) => `${label}: HTTP ${r?.status ?? 'no answer'}${r?.error ? ` (${r.error})` : ''}`;
+
+// API-02 (resource token) and API-06 (exchanged token): list, upload, download and delete in the probe bucket.
+function storageRoundTripCheck({ id, probe, matrix, description }) {
+  return {
+    id,
+    group: 'api_matrix',
+    matrix,
+    description,
+    run: (c) => {
+      const p = apiProbe(c, probe);
+      if (p.skip) return p.skip;
+      const r = p.r;
+      if (r.skipped) return skip(r.skipped);
+      const expected = 'list, upload, download (same bytes) and delete succeed';
+      const problems = [];
+      for (const step of ['list', 'upload', 'download', 'delete']) if (!r[step] || r[step].error || !okStatus(r[step])) problems.push(describeFailure(step, r[step]));
+      if (r.download?.matches === false) problems.push('the downloaded bytes differ from the uploaded bytes');
+      if (problems.length) {
+        const missing = r.list?.status === 404 || r.upload?.status === 404;
+        return fail(expected, r, `${problems.join('; ')}${missing ? `. ${MIGRATION_HINT}` : ''}`);
+      }
+      return pass(expected, r);
+    },
+  };
+}
+
+// API-04 (resource token) and API-07 (exchanged token): a postgres_changes subscription receives an insert.
+function realtimeChangesCheck({ id, probe, matrix, description }) {
+  return {
+    id,
+    group: 'api_matrix',
+    matrix,
+    description,
+    run: (c) => {
+      const p = apiProbe(c, probe);
+      if (p.skip) return p.skip;
+      const r = p.r;
+      if (r.skipped) return skip(r.skipped);
+      const expected = 'channel joins and receives the change';
+      const actual = { subscribed: r.subscribed, received: r.received, ms: r.ms, ...(r.error && { error: r.error }) };
+      if (r.received) return pass(expected, actual);
+      if (r.error && /within \d+ ms/.test(r.error)) return warn(expected, actual, `Inconclusive: ${r.error}.`);
+      return fail(expected, actual, r.error ?? 'No change event arrived.');
+    },
+  };
+}
 
 const API_CHECKS = [
   {
@@ -592,26 +684,18 @@ const API_CHECKS = [
       return pass(expected, actual);
     },
   },
-  {
+  storageRoundTripCheck({
     id: 'api_storage_round_trip',
-    group: 'api_matrix',
+    probe: 'storage_round_trip',
     matrix: ['API-02'],
     description: `Storage list, upload and download over REST with the token (private bucket vercel-oidc-probe) all succeed`,
-    run: (c) => {
-      const p = apiProbe(c, 'storage_round_trip');
-      if (p.skip) return p.skip;
-      const r = p.r;
-      const expected = 'list, upload, download (same bytes) and delete succeed';
-      const problems = [];
-      for (const step of ['list', 'upload', 'download', 'delete']) if (!r[step] || r[step].error || !okStatus(r[step])) problems.push(describeFailure(step, r[step]));
-      if (r.download?.matches === false) problems.push('the downloaded bytes differ from the uploaded bytes');
-      if (problems.length) {
-        const missing = r.list?.status === 404 || r.upload?.status === 404;
-        return fail(expected, r, `${problems.join('; ')}${missing ? `. ${MIGRATION_HINT}` : ''}`);
-      }
-      return pass(expected, r);
-    },
-  },
+  }),
+  storageRoundTripCheck({
+    id: 'api_storage_round_trip_exchanged',
+    probe: 'storage_round_trip_exchanged',
+    matrix: ['API-06'],
+    description: `Storage list, upload and download over REST with the exchanged token (private bucket vercel-oidc-probe) all succeed`,
+  }),
   {
     id: 'api_storage_s3',
     group: 'api_matrix',
@@ -627,22 +711,18 @@ const API_CHECKS = [
       return okStatus(r) ? pass(expected, actual) : fail(expected, actual, r.error ?? `HTTP ${r.status}`);
     },
   },
-  {
+  realtimeChangesCheck({
     id: 'api_realtime_postgres_changes',
-    group: 'api_matrix',
+    probe: 'realtime',
     matrix: ['API-04'],
     description: 'A Realtime subscription with the token and the apikey joins the channel and receives a change (insert into public.realtime_probe)',
-    run: (c) => {
-      const p = apiProbe(c, 'realtime');
-      if (p.skip) return p.skip;
-      const r = p.r;
-      const expected = 'channel joins and receives the change';
-      const actual = { subscribed: r.subscribed, received: r.received, ms: r.ms, ...(r.error && { error: r.error }) };
-      if (r.received) return pass(expected, actual);
-      if (r.error && /within \d+ ms/.test(r.error)) return warn(expected, actual, `Inconclusive: ${r.error}.`);
-      return fail(expected, actual, r.error ?? 'No change event arrived.');
-    },
-  },
+  }),
+  realtimeChangesCheck({
+    id: 'api_realtime_postgres_changes_exchanged',
+    probe: 'realtime_exchanged',
+    matrix: ['API-07'],
+    description: 'A Realtime subscription with the exchanged token and the apikey joins the channel and receives a change (insert into public.realtime_probe)',
+  }),
 ];
 
 // ---- Negative checks (N-xx, X-xx): every request must be refused. ----
@@ -678,6 +758,37 @@ function loginVerdict(r) {
   if (r.skipped) return verdict('skipped', r.skipped);
   if (r.current_user) return verdict('accepted');
   return isAuthFailure(r) ? verdict('rejected') : verdict('inconclusive', r.error ?? 'no answer');
+}
+
+// A refusal proves nothing when its control (the same request with a token the service accepts) did not succeed.
+const controlled = (v, control) => (v.result === 'rejected' && control && !control.ok ? verdict('inconclusive', `${control.reason}, so a refusal proves nothing`) : v);
+
+// A direct login is skipped, as in jit_direct_login, when the host has no address or only an IPv6 one this runtime cannot reach.
+function directLoginVerdict(r) {
+  if (r?.resolve_failed) return verdict('skipped', 'the direct host has no IPv4 or IPv6 address');
+  if (r?.family === 6 && isNoRoute(r)) return verdict('skipped', 'the direct host has only an IPv6 address, and this runtime has no IPv6 route');
+  return loginVerdict(r);
+}
+
+// N-13: the JIT route must refuse the exchanged token before its role check. A 403 role mismatch means mgmt-api
+// authenticated the project-signed token, which the OIDC-secretless doc says verifyJwt does not do.
+function jitRouteVerdict(r) {
+  const v = httpVerdict(r, [401, 403]);
+  if (v.result === 'rejected' && r.status === 403 && r.error?.includes(JIT_ROLE_MISMATCH)) {
+    return verdict('inconclusive', `403 "${JIT_ROLE_MISMATCH}": mgmt-api authenticated the project-signed token and only the role check refused it`);
+  }
+  return v;
+}
+
+// N-12: the verify_jwt on echo function. A 401 without the x-echo-function header came from the Functions ingress.
+function ingressVerdict(r) {
+  if (!r) return verdict('skipped', 'not run');
+  if (r.skipped) return verdict('skipped', r.skipped);
+  if (r.status === null || r.status === undefined) return verdict('inconclusive', `no answer${r.error ? `: ${r.error}` : ''}`);
+  if (is2xx(r.status)) return verdict('accepted');
+  if (r.status === 404) return verdict('inconclusive', 'echo-headers-jwt is not deployed; run `pnpm run deploy-functions`');
+  if (r.status === 401 && !r.echo_header) return verdict('rejected');
+  return verdict('inconclusive', `HTTP ${r.status}${r.echo_header ? ' from the function itself' : ''}`);
 }
 
 // `status` pins the HTTP status (X-07: 404). `codes` lists the accepted OAuth error codes (empty: any 4xx).
@@ -805,6 +916,57 @@ const NEGATIVE_CHECKS = [
         { label: 'resource token', v: httpVerdict(m.resource, [403]), r: m.resource },
         { label: 'exchanged token', v: httpVerdict(m.exchanged, [403]), r: m.exchanged },
       ], null, 'was allowed to call the Management API');
+    },
+  },
+  {
+    // Not a `gateway` check: runOnGateways would turn a v2 acceptance into a known-issue warning.
+    id: 'neg_resource_token_project_jwt_only',
+    group: 'negative',
+    matrix: ['N-12'],
+    description: "Auth admin (api-gateway v1 and v2) and an Edge Function with verify_jwt on (echo-headers-jwt) refuse the Vercel resource token: they accept only JWTs signed with the project's keys",
+    run: (c) => {
+      const s = needResource(c);
+      if (s) return s;
+      const v1 = c.sc.services;
+      if (!v1 || v1.skipped) return skip(v1?.skipped ?? 'Service probes were not run.');
+      const v2 = c.gatewayV2?.services && !c.gatewayV2.services.skipped ? c.gatewayV2.services : null;
+      const v2Skipped = { skipped: c.gatewayV2?.services?.skipped ?? 'api-gateway v2 requests were not run.' };
+      // A refusal proves something only when the same service accepted the exchanged token.
+      const exchangedControl = (r, what) => (okStatus(r) && !r.error
+        ? { ok: true }
+        : { ok: false, reason: `${what} did not accept the exchanged token (${r?.status ?? r?.skipped ?? r?.error ?? 'not run'})` });
+      const authV2 = v2?.auth_admin_resource_token ?? v2Skipped;
+      const authV2Verdict = () => {
+        const v = controlled(httpVerdict(authV2, [401, 403]), exchangedControl(v2?.auth_admin_list_users, 'Auth admin on v2 (TX-07a)'));
+        return v.result === 'rejected' && !isForwarded('v2', authV2.gateway_version) ? verdict('inconclusive', notForwardedReason(authV2.gateway_version)) : v;
+      };
+      const echo = v1.edge_function_jwt_resource_token;
+      return refusalResult('HTTP 401 or 403 from Auth admin on v1 and v2; 401 from the Functions ingress before the function runs', [
+        { label: 'Auth admin (v1)', v: controlled(httpVerdict(v1.auth_admin_resource_token, [401, 403]), exchangedControl(v1.auth_admin_list_users, 'Auth admin (TX-04)')), r: v1.auth_admin_resource_token },
+        { label: 'Auth admin (v2)', v: v2 ? authV2Verdict() : verdict('skipped', v2Skipped.skipped), r: authV2 },
+        { label: 'Edge Function with verify_jwt on', v: controlled(ingressVerdict(echo), exchangedControl(v1.header_echo_jwt, 'echo-headers-jwt (TX-07b)')), r: echo },
+      ], null, 'accepted the Vercel resource token');
+    },
+  },
+  {
+    id: 'neg_exchanged_token_database',
+    group: 'negative',
+    matrix: ['N-13'],
+    description: `The exchanged token is refused as the Postgres password (pooler login as ${JIT_ROLE}.<ref> with --jit=true, and direct login) and on the JIT route, which accepts Vercel tokens and platform JWTs, not project-signed ones`,
+    run: (c) => {
+      const s = needNegative(c);
+      if (s) return s;
+      const x = c.negative.exchanged_db;
+      if (!x) return skip('The exchanged-token database probes were not run.');
+      if (x.skipped) return skip(x.skipped);
+      const directControl = c.jit?.direct_login?.current_user === JIT_ROLE
+        ? { ok: true }
+        : { ok: false, reason: `the control direct login (jit_direct_login) did not run as ${JIT_ROLE}` };
+      return refusalResult('pooler and direct logins refused (28P01); JIT route 401 or 403 without authenticating the token', [
+        { label: 'pooler login', v: controlled(loginVerdict(x.pooler), loginControl(c)), r: x.pooler },
+        { label: 'direct login', v: controlled(directLoginVerdict(x.direct), directControl), r: x.direct },
+        { label: 'JIT route', v: jitRouteVerdict(x.jit_route), r: x.jit_route },
+      ], null, 'accepted the exchanged token');
     },
   },
 ];
@@ -2232,6 +2394,7 @@ const CHECKS = [
   {
     id: 'jit_direct_login',
     group: 'jit',
+    matrix: ['DB-06'],
     description: `Postgres login to the direct host (db.<project host>, IPv4 if it has an address, else IPv6) with the JIT token as the password runs as ${JIT_ROLE}`,
     run: (c) => {
       const s = needJitToken(c);

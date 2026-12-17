@@ -236,6 +236,8 @@ async function runDiagnostics(req) {
       readOnlyToken: readOnly.token,
       exchangedToken: exchange.token,
       login: (token, role) => loginPooler(token, '--jit=true', undefined, undefined, undefined, { role }),
+      // N-13: the exchanged token on the direct host.
+      loginDirect: (token) => (directHost ? loginDirect(token, directHost) : { skipped: 'no direct host: SUPABASE_URL has no project ref' }),
       exchange: (params, forRef) => postExchange(params, forRef),
       tamper,
       randomRef,

@@ -96,21 +96,29 @@ test('runServiceProbes sends the token, forwarding header and apikey, and keeps 
     });
   };
   const r = await runServiceProbes({ baseUrl: 'https://x.supabase.co', apikey: 'pub', resourceToken: 'tok', exchangedToken: 'xtok', variant: 'v2', fetchImpl });
-  assert.equal(calls.length, 4);
+  // v2: Auth admin (exchanged and resource token), Storage, the Edge Function and its control, and the exchanged-token
+  // REST and GraphQL reads. The functions with verify_jwt off and the echo functions run on v1 only.
+  assert.equal(calls.length, 7);
   assert.ok(calls.every((c) => c.headers.apikey === 'pub' && c.headers['sb-forward-traffic'] === 'true'));
-  const bearer = (path) => calls.find((c) => c.url.includes(path) && c.headers.Authorization)?.headers.Authorization;
-  assert.equal(bearer('/auth/v1/admin'), 'Bearer xtok');
-  assert.equal(bearer('/functions/v1'), 'Bearer xtok');
-  assert.equal(bearer('/storage/v1'), 'Bearer tok');
-  assert.equal(calls.filter((c) => c.headers.Authorization).length, 4);
-  assert.equal(calls.filter((c) => c.url.includes('/functions/v1') && c.headers.Authorization === 'Bearer not.a.jwt').length, 1);
+  const bearers = (path) => calls.filter((c) => c.url.includes(path) && c.headers.Authorization).map((c) => c.headers.Authorization).sort();
+  assert.deepEqual(bearers('/auth/v1/admin'), ['Bearer tok', 'Bearer xtok']);
+  assert.deepEqual(bearers('/functions/v1'), ['Bearer not.a.jwt', 'Bearer xtok']);
+  assert.deepEqual(bearers('/storage/v1'), ['Bearer tok']);
+  assert.deepEqual(bearers('/rest/v1/countries'), ['Bearer xtok']);
+  assert.deepEqual(bearers('/graphql/v1'), ['Bearer xtok']);
   assert.equal(r.auth_admin_list_users.user_count, 1);
+  assert.equal(r.auth_admin_resource_token.user_count, 1);
   assert.equal(r.storage_list.bucket_count, 1);
   assert.equal(r.edge_function_no_token.status, 401);
   assert.equal(r.edge_function.gateway_version, 'v2');
+  assert.equal(r.rest_exchanged.row_count, 1);
+  assert.match(r.rest_exchanged.rows_sha256, /^[0-9a-f]{64}$/);
   assert.doesNotMatch(JSON.stringify(r), /secret-sub|x@y\.z|tok"/);
   const v1 = await runServiceProbes({ baseUrl: 'https://x.supabase.co', apikey: 'pub', resourceToken: 'tok', exchangedToken: 'xtok', variant: 'v1', fetchImpl });
-  assert.ok(v1 && calls.slice(4).every((c) => !('sb-forward-traffic' in c.headers)));
+  assert.ok(v1 && calls.slice(7).every((c) => !('sb-forward-traffic' in c.headers)));
+  const v1Bearers = (path) => calls.slice(7).filter((c) => c.url.includes(path)).map((c) => c.headers.Authorization).sort();
+  assert.deepEqual(v1Bearers('/functions/v1/verify-supabase'), ['Bearer xtok']);
+  assert.deepEqual(v1Bearers('/functions/v1/echo-headers-jwt'), ['Bearer tok', 'Bearer xtok']);
 });
 
 test('runServiceProbes skips Auth admin and the Edge Function when the exchange gave no token', async () => {
@@ -296,6 +304,103 @@ test('TX-07a: a refusal names the gateway and its version, or Auth and its own e
   assert.match(gw.detail, /api-gateway refused it \(sb-gateway-version v1\): Invalid authentication credentials/);
   const auth = await run({ status: 403, gateway_version: 'v1', error_origin: 'auth', error_code: 'not_admin', error: 'User not allowed' });
   assert.match(auth.detail, /Auth refused it \(not_admin\): User not allowed/);
+});
+
+// ---- API-05: the Data API with the exchanged token ----
+const ROWS_A = 'a'.repeat(64);
+const read = (over = {}) => ({ ...OK, row_count: 2, rows_sha256: ROWS_A, ...over });
+const api05 = ({ v1 = {}, v2 = {}, vercelRows = ROWS_A } = {}) => {
+  const d = data({ v1: probes({ rest_exchanged: read(), graphql_exchanged: read(), ...v1 }), v2: probes({ rest_exchanged: read(), graphql_exchanged: read(), ...v2 }) });
+  d.gateway_v2.gateway_versions = { ...d.gateway_v2.gateway_versions, rest_exchanged: 'v2', graphql_exchanged: 'v2' };
+  d.api_matrix = { rest_graphql: { rest: { ...OK, row_count: 2, rows_sha256: vercelRows } } };
+  return d;
+};
+
+test('API-05 passes on v1 and v2 when REST and GraphQL return the Vercel-token rows', async () => {
+  const r = await check('api_rest_graphql_exchanged', { data: api05(), ctx });
+  assert.deepEqual([r.status, r.detail, r.matrix], ['pass', 'v1 pass, v2 pass', ['API-05']]);
+  const noVercel = await check('api_rest_graphql_exchanged', { data: api05({ vercelRows: null }), ctx });
+  assert.equal(noVercel.status, 'pass');
+  assert.match(noVercel.variants.v1.detail, /only REST and GraphQL were compared/);
+});
+
+test('API-05 fails on a refusal or on rows that differ; warns when v2 was not forwarded or there are no rows', async () => {
+  const graphqlDiffers = await check('api_rest_graphql_exchanged', { data: api05({ v1: { graphql_exchanged: read({ rows_sha256: 'b'.repeat(64) }) } }), ctx });
+  assert.equal(graphqlDiffers.status, 'fail');
+  assert.match(graphqlDiffers.variants.v1.detail, /GraphQL rows differ from the REST rows/);
+  const notVercel = await check('api_rest_graphql_exchanged', { data: api05({ vercelRows: 'c'.repeat(64) }), ctx });
+  assert.match(notVercel.variants.v1.detail, /differ from the rows read with the Vercel token/);
+  const refused = await check('api_rest_graphql_exchanged', { data: api05({ v1: { rest_exchanged: { status: 401, error: 'PGRST301: No suitable key' } } }), ctx });
+  assert.equal(refused.status, 'fail');
+  assert.match(refused.variants.v1.detail, /REST: HTTP 401/);
+  const d = api05();
+  d.gateway_v2.gateway_versions.graphql_exchanged = 'v1';
+  const notForwarded = await check('api_rest_graphql_exchanged', { data: d, ctx });
+  assert.deepEqual([notForwarded.status, notForwarded.variants.v2.status], ['warn', 'warn']);
+  const empty = await check('api_rest_graphql_exchanged', { data: api05({ v1: { rest_exchanged: read({ row_count: 0 }) } }), ctx });
+  assert.equal(empty.variants.v1.status, 'warn');
+  const skipped = { skipped: 'token exchange did not return a token' };
+  const none = await check('api_rest_graphql_exchanged', { data: api05({ v1: { rest_exchanged: skipped }, v2: { rest_exchanged: skipped } }), ctx });
+  assert.equal(none.status, 'skip');
+});
+
+// ---- TX-09: verify-supabase verifies the exchanged token itself ----
+test('TX-09: verify-supabase passes on 200, warns when missing or on HS256, fails when it refuses the token', async () => {
+  const run = (p) => check('service_edge_function_self_verify_exchanged', { data: withProbes({ edge_function_self_verify_exchanged: p }), ctx });
+  const ok = await run({ ...OK, function: 'verify-supabase' });
+  assert.deepEqual([ok.status, ok.matrix], ['pass', ['TX-09']]);
+  assert.equal((await run({ status: 404, error: 'not found' })).status, 'warn');
+  const hs = await run({ status: 401, error: 'the token is signed with the legacy HS256 JWT secret, which has no public key' });
+  assert.equal(hs.status, 'warn');
+  assert.match(hs.detail, /Rotate to asymmetric signing keys/);
+  const refused = await run({ status: 401, error: 'ref is not this project' });
+  assert.equal(refused.status, 'fail');
+  assert.match(refused.detail, /verify-supabase refused the exchanged token: ref is not this project/);
+  assert.equal((await run({ ...OK, error: 'the function did not verify the token' })).status, 'fail');
+  assert.equal((await run({ skipped: 'token exchange did not return a token' })).status, 'skip');
+});
+
+// ---- N-12: the Vercel token where only project-signed JWTs work ----
+const REFUSED_AUTH = { status: 401, error: 'invalid JWT', error_origin: 'auth', gateway_version: 'v1' };
+const INGRESS_REFUSED = { status: 401, echo_header: false, error: 'Invalid JWT', function: 'echo-headers-jwt' };
+const n12 = ({ v1 = {}, v2 = {} } = {}) => data({
+  v1: probes({ auth_admin_resource_token: REFUSED_AUTH, edge_function_jwt_resource_token: INGRESS_REFUSED, header_echo_jwt: echoOk('echo-headers-jwt'), ...v1 }),
+  v2: probes({ auth_admin_resource_token: { ...REFUSED_AUTH, gateway_version: 'v2' }, ...v2 }),
+});
+const runN12 = (d) => check('neg_resource_token_project_jwt_only', { data: d, ctx });
+
+test('N-12 passes when Auth admin (v1 and v2) and the verify_jwt on function refuse the Vercel token', async () => {
+  const r = await runN12(n12());
+  assert.equal(r.status, 'pass', r.detail);
+  assert.deepEqual(r.matrix, ['N-12']);
+  assert.deepEqual(Object.keys(r.actual), ['Auth admin (v1)', 'Auth admin (v2)', 'Edge Function with verify_jwt on']);
+});
+
+test('N-12 fails on any acceptance, including one on api-gateway v2 only', async () => {
+  const v2Accepts = await runN12(n12({ v2: { auth_admin_resource_token: { ...OK, gateway_version: 'v2', user_count: 1 } } }));
+  assert.equal(v2Accepts.status, 'fail');
+  assert.match(v2Accepts.detail, /regression: Auth admin \(v2\) accepted the Vercel resource token/);
+  const edgeAccepts = await runN12(n12({ v1: { edge_function_jwt_resource_token: echoOk('echo-headers-jwt') } }));
+  assert.equal(edgeAccepts.status, 'fail');
+  assert.match(edgeAccepts.detail, /Edge Function with verify_jwt on accepted/);
+});
+
+test('N-12 is inconclusive when v2 was not forwarded, a control failed, or the function answered itself', async () => {
+  const notForwarded = await runN12(n12({ v2: { auth_admin_resource_token: REFUSED_AUTH } }));
+  assert.equal(notForwarded.status, 'warn');
+  assert.match(notForwarded.detail, /Auth admin \(v2\): request was not forwarded to api-gateway v2/);
+  const noControl = await runN12(n12({ v1: { auth_admin_list_users: { status: 401, error: 'bad' } } }));
+  assert.equal(noControl.status, 'warn');
+  assert.match(noControl.detail, /Auth admin \(TX-04\) did not accept the exchanged token \(401\), so a refusal proves nothing/);
+  const functionRan = await runN12(n12({ v1: { edge_function_jwt_resource_token: { status: 500, echo_header: true, error: 'boom' } } }));
+  assert.equal(functionRan.status, 'warn');
+  const missing = await runN12(n12({ v1: { edge_function_jwt_resource_token: { status: 404, error: 'not found' } } }));
+  assert.match(missing.detail, /echo-headers-jwt is not deployed/);
+});
+
+test('N-12 skips without the service probes', async () => {
+  const d = oidcData({ server_credential: { auth_path: 'vercel_oidc_marketplace', resource_token: { claims: {} } } });
+  assert.equal((await runN12(d)).status, 'skip');
 });
 
 test('the auth admin probe tells an Auth error body from a gateway body', async () => {

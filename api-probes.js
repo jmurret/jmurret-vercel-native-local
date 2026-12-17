@@ -1,12 +1,12 @@
-// Probes for the API rows of the test matrix (API-01..04). They send the Vercel resource token as the bearer token
-// and the publishable key as apikey. Results keep statuses, counts and booleans, never a token or a response body.
+// Probes for the API rows of the test matrix (API-01..04, API-06, API-07). They send the Vercel resource token (or, for
+// API-06 and API-07, the exchanged token) as the bearer token and the publishable key as apikey. Results keep statuses,
+// counts and booleans, never a token or a response body.
 const { randomBytes } = require('node:crypto');
 const { callService } = require('./service-probes');
 const { signRequest, EMPTY_PAYLOAD_SHA256 } = require('./sigv4');
+const { REST_PATH, GRAPHQL_QUERY, restRows, graphqlRows, rowsDigest, graphqlError } = require('./data-api');
 
 const BUCKET = 'vercel-oidc-probe';
-const REST_PATH = '/rest/v1/countries?select=id,name&order=id.asc';
-const GRAPHQL_QUERY = '{ countriesCollection(orderBy: [{ id: AscNullsLast }]) { edges { node { id name } } } }';
 const REALTIME_TIMEOUT_MS = 8000;
 const S3_PATH = '/storage/v1/s3/';
 
@@ -26,20 +26,20 @@ async function restAndGraphql(base, token, exchangedToken) {
     callService({ ...base, token, method: 'POST', path: '/graphql/v1', body: { query: GRAPHQL_QUERY } }),
     exchangedToken ? callService({ ...base, token: exchangedToken, path: REST_PATH }) : null,
   ]);
-  const restRows = (r) => (Array.isArray(r?.parsed) ? r.parsed.map((row) => `${row.id}:${row.name}`) : null);
-  const edges = graphql.parsed?.data?.countriesCollection?.edges;
-  const graphqlRows = Array.isArray(edges) ? edges.map(({ node }) => `${node.id}:${node.name}`) : null;
+  const resourceRows = restRows(rest.parsed);
+  const gqlRows = graphqlRows(graphql.parsed);
+  const gqlError = graphqlError(graphql);
   const same = (a, b) => (a && b ? JSON.stringify(a) === JSON.stringify(b) : null);
-  const referenceRows = restRows(reference);
+  const referenceRows = restRows(reference?.parsed);
   return {
-    rest: { ...shape(rest), ...(rest.error ? {} : { row_count: restRows(rest)?.length ?? null }) },
+    rest: { ...shape(rest), ...(rest.error ? {} : { row_count: resourceRows?.length ?? null, rows_sha256: rowsDigest(resourceRows) }) },
     graphql: {
       ...shape(graphql),
-      ...(!graphql.error && graphql.parsed?.errors ? { error: String(graphql.parsed.errors[0]?.message ?? 'GraphQL errors').slice(0, 300) } : {}),
-      row_count: graphqlRows?.length ?? null,
+      ...(gqlError && { error: gqlError }),
+      row_count: gqlRows?.length ?? null,
     },
     reference: reference ? { ...shape(reference), row_count: referenceRows?.length ?? null } : { skipped: 'no exchanged token' },
-    matches_reference: { rest: same(restRows(rest), referenceRows), graphql: same(graphqlRows, referenceRows) },
+    matches_reference: { rest: same(resourceRows, referenceRows), graphql: same(gqlRows, referenceRows) },
   };
 }
 
@@ -85,11 +85,14 @@ async function s3ListBuckets({ baseUrl, ref, s3Key, s3KeyIssue, token, region, f
   }
 }
 
-// API-04: join a channel with the token and the apikey, insert a row over REST and wait for the change event.
+// API-04 and API-07: join a channel with the token and the apikey, insert a row over REST and wait for the change
+// event. Each probe inserts its own note and listens only for it: API-04 and API-07 run at the same time, and one must
+// not take the other's insert as its own.
 async function realtimeChanges({ baseUrl, apikey, token, fetchImpl = fetch, createClientImpl = (...a) => require('@supabase/supabase-js').createClient(...a), timeoutMs = REALTIME_TIMEOUT_MS }) {
   const started = Date.now();
   const base = { baseUrl, apikey, token, fetchImpl };
   const scrub = (text) => [token, apikey].filter(Boolean).reduce((out, secret) => out.split(secret).join('<redacted>'), String(text)).slice(0, 300);
+  const note = `matrix-${randomBytes(6).toString('hex')}`;
   let client;
   let rowId = null;
   try {
@@ -100,14 +103,17 @@ async function realtimeChanges({ baseUrl, apikey, token, fetchImpl = fetch, crea
       let subscribed = false;
       const channel = client
         .channel(`matrix-probe-${randomBytes(6).toString('hex')}`)
-        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'realtime_probe' }, () => {
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'realtime_probe', filter: `note=eq.${note}` }, (payload) => {
+          // The server filters on the note. This guards against an event that still names another probe's note.
+          const seen = payload?.new?.note;
+          if (typeof seen === 'string' && seen !== note) return;
           clearTimeout(timer);
           resolve({ subscribed: true, received: true });
         });
       channel.subscribe(async (status, err) => {
         if (status === 'SUBSCRIBED') {
           subscribed = true;
-          const insert = await callService({ ...base, method: 'POST', path: '/rest/v1/realtime_probe', body: { note: 'matrix' }, headers: { Prefer: 'return=representation' } });
+          const insert = await callService({ ...base, method: 'POST', path: '/rest/v1/realtime_probe', body: { note }, headers: { Prefer: 'return=representation' } });
           if (insert.error) {
             clearTimeout(timer);
             resolve({ subscribed, received: false, error: `the insert failed: ${insert.error}` });
@@ -132,17 +138,29 @@ async function realtimeChanges({ baseUrl, apikey, token, fetchImpl = fetch, crea
   }
 }
 
-// Runs the four API probes on api-gateway v1.
+// Runs the API probes on api-gateway v1: API-01..04 with the resource token, and Storage (API-06) and Realtime (API-07)
+// again with the exchanged token, when the exchange returned one.
 async function runApiProbes({ baseUrl, ref, apikey, resourceToken, exchangedToken, s3Key, s3KeyIssue, region, fetchImpl, createClientImpl, now, realtimeTimeoutMs }) {
   if (!resourceToken || !apikey) return { skipped: 'no resource token or publishable key' };
   const base = { baseUrl, apikey, variant: 'v1', fetchImpl };
-  const [restGraphql, storage, s3, realtime] = await Promise.all([
+  const noExchange = { skipped: 'no exchanged token' };
+  const realtimeWith = (token) => realtimeChanges({ baseUrl, apikey, token, fetchImpl, createClientImpl, timeoutMs: realtimeTimeoutMs });
+  const [restGraphql, storage, s3, realtime, storageExchanged, realtimeExchanged] = await Promise.all([
     restAndGraphql(base, resourceToken, exchangedToken),
     storageRoundTrip(base, resourceToken),
     s3ListBuckets({ baseUrl, ref, s3Key, s3KeyIssue, token: resourceToken, region, fetchImpl, now }),
-    realtimeChanges({ baseUrl, apikey, token: resourceToken, fetchImpl, createClientImpl, timeoutMs: realtimeTimeoutMs }),
+    realtimeWith(resourceToken),
+    exchangedToken ? storageRoundTrip(base, exchangedToken) : noExchange,
+    exchangedToken ? realtimeWith(exchangedToken) : noExchange,
   ]);
-  return { rest_graphql: restGraphql, storage_round_trip: storage, s3, realtime };
+  return {
+    rest_graphql: restGraphql,
+    storage_round_trip: storage,
+    s3,
+    realtime,
+    storage_round_trip_exchanged: storageExchanged,
+    realtime_exchanged: realtimeExchanged,
+  };
 }
 
 module.exports = { BUCKET, restAndGraphql, storageRoundTrip, s3ListBuckets, realtimeChanges, runApiProbes };

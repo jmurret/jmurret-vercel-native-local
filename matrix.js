@@ -6,7 +6,7 @@ const CATALOG = [
   { id: 'DB-03', test: 'Mint with role: supabase_read_only_user and connect as that user', expected: 'Reads succeed; writes fail with a permission error' },
   { id: 'DB-04', test: 'Prisma in transaction mode with &pgbouncer=true', expected: 'Queries succeed' },
   { id: 'DB-05', test: 'A pooler login whose password is minted on every connection (password: () => getIntegrationToken(...)), repeated every minute for 30 minutes', expected: 'Connections opened after the first token expires still log in', soak: true },
-  { id: 'DB-06', test: 'DB-01 against the direct host POSTGRES_HOST:5432 as postgres, token as password', expected: 'Login succeeds as postgres' },
+  { id: 'DB-06', test: 'DB-01 against the direct host db.<project host> (the value of POSTGRES_HOST) on port 5432 as postgres, token as password', expected: 'Login succeeds as postgres' },
   { id: 'API-01', test: 'Data API select over REST and GraphQL, token as bearer, publishable key in apikey', expected: '200, same rows as with service_role' },
   { id: 'API-02', test: 'Storage list, upload and download over REST with the token', expected: 'All succeed' },
   { id: 'API-03', test: 'Storage over the S3 protocol with the token', expected: 'Request succeeds' },
